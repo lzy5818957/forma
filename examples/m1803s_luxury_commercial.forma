@@ -1,0 +1,295 @@
+# ==============================================================================
+# RISING GUITAR M-1803S — 100% Pure-Rust Luxury Jewelry Commercial in Forma!
+# Zero Blender. Zero GPU required. Single 1.7 MB binary: CAD + Path Tracer + Audio + Video.
+# ==============================================================================
+
+t_safe = max(t, 0.0)
+sec = max(time, 0.0)
+s = 0.01
+
+# ------------------------------------------------------------------------------
+# 1. 3-ACT LUXURY CHOREOGRAPHY (12.0s @ 24/30fps)
+#    Act 1 (0.0s - 4.5s): Hero Orbital Showcase + Crown Spin (ideal for --breakdown laser wipe!)
+#    Act 2 (4.5s - 8.0s): Macro Precision Threads + Animated Hex Nut & Washer Locking
+#    Act 3 (8.0s - 12.0s): Regal Pullback + Parisian Luxury End Card
+# ------------------------------------------------------------------------------
+in_act1 = step(0.0, 4.499 - sec)
+in_act2 = step(4.5, sec) * step(0.0, 7.999 - sec)
+in_act3 = step(8.0, sec)
+
+u1 = clamp(sec / 4.5, 0.0, 1.0)
+u2 = clamp((sec - 4.5) / 3.5, 0.0, 1.0)
+u3 = clamp((sec - 8.0) / 4.0, 0.0, 1.0)
+
+# Act 2 mechanical assembly: hex nut & washer smoothly glide & screw into lock at 7.3s!
+asm_p = smoothstep(0.08, 0.80, u2)
+nut_dx = lerp(5.2, 0.0, asm_p) * in_act2
+nut_spin = lerp(220.0, 0.0, asm_p) * in_act2
+wash_dx = lerp(2.4, 0.0, asm_p) * in_act2
+
+# Act 1 crown spin: half-moon kidney tuning button gracefully turns 90° during the orbital showcase!
+btn_spin = lerp(22.0, 112.0, smoothstep(0.15, 0.92, u1)) * in_act1 + 32.0 * (1.0 - in_act1)
+
+# ------------------------------------------------------------------------------
+# 2. PARAMETRIC M-1803S LOCKING GUITAR TUNER (12 Watertight CAD Parts in mm!)
+# ------------------------------------------------------------------------------
+_main_cyl = cyl(9.0, 9.8, segs=48, axis=x, at=(4.9, 0, 9.5))
+_lower_box = box(9.8, 18.0, 9.8, at=(4.9, 0, 4.9))
+_ear_arm = box(2.4, 8.0, 6.0) | rot(36, 0, 0) | move(8.6, 7.2, 13.4)
+_ear_tip = cyl(3.4, 2.4, segs=32, axis=x, at=(8.6, 10.2, 15.6))
+_ear_hole = cyl(1.35, 8.0, segs=24, axis=x, at=(8.6, 10.2, 15.6))
+housing = _main_cyl
+  | add(_lower_box)
+  | add(_ear_arm)
+  | add(_ear_tip)
+  | cut(_ear_hole)
+  | scale(s)
+  | move(-0.10, 0.0, 0.0004)
+  | rot(0, 0, -18)
+  | smooth(32, weighted=true)
+  | mat("mirror_chrome", color=(0.94, 0.96, 0.99), metallic=1.0, roughness=0.052, coat=0.4, coat_roughness=0.015, micro_roughness=0.012)
+
+# Rear 48-tooth knurled locking thumbwheel (M-1803S signature locking dial!)
+_knurl = gear(48, module=0.35, h=2.6, pressure_angle=20, bore=0) | rot(0, 90, 0) | move(-2.8, 0, 9.5)
+_dial_cap = cyl(8.2, 1.4, segs=48, axis=x, at=(-2.6, 0, 9.5))
+_dial_stem = cyl(5.6, 2.2, segs=36, axis=x, at=(-0.6, 0, 9.5))
+_ring1 = pipe(6.6, 6.1, 0.8, segs=48) | rot(0, 90, 0) | move(-3.4, 0, 9.5)
+_ring2 = pipe(4.2, 3.7, 0.8, segs=48) | rot(0, 90, 0) | move(-3.4, 0, 9.5)
+thumbwheel = _knurl
+  | add(_dial_cap)
+  | add(_dial_stem)
+  | cut(_ring1)
+  | cut(_ring2)
+  | scale(s)
+  | move(-0.10, 0.0, 0.0004)
+  | rot(0, 0, -18)
+  | smooth(28, weighted=true)
+  | mat("satin_chrome", color=(0.88, 0.91, 0.95), metallic=1.0, roughness=0.14, coat=0.2, micro_roughness=0.025)
+
+collar = cone(4.7, 3.5, 10.5, segs=44, at=(4.9, -4.2, 22.0))
+  | scale(s)
+  | move(-0.10, 0.0, 0.0004)
+  | rot(0, 0, -18)
+  | smooth(36, weighted=true)
+  | mat("mirror_chrome", color=(0.94, 0.96, 0.99), metallic=1.0, roughness=0.042, coat=0.4)
+
+graphite_ring = cyl(3.45, 2.2, segs=40, at=(4.9, -4.2, 28.0))
+  | scale(s)
+  | move(-0.10, 0.0, 0.0004)
+  | rot(0, 0, -18)
+  | smooth(36)
+  | mat("graphite", color=(0.045, 0.05, 0.06), metallic=0.3, roughness=0.35)
+
+button_neck = cyl(3.8, 1.6, segs=40, at=(4.9, -4.2, 29.7))
+  | scale(s)
+  | move(-0.10, 0.0, 0.0004)
+  | rot(0, 0, -18)
+  | smooth(36)
+  | mat("mirror_chrome", color=(0.94, 0.96, 0.99), metallic=1.0, roughness=0.042, coat=0.4)
+
+_btn_dome = cyl(10.8, 7.2, segs=56, axis=x, at=(4.9, -4.2, 33.4))
+_btn_trim = box(14.0, 26.0, 12.0, at=(4.9, -4.2, 24.6))
+_btn_recess = cyl(2.6, 3.0, segs=32, at=(4.9, -4.2, 43.9))
+button = _btn_dome
+  | cut(_btn_trim)
+  | cut(_btn_recess)
+  | rot(0, 0, btn_spin, pivot=(4.9, -4.2, 33.4))
+  | scale(s)
+  | move(-0.10, 0.0, 0.0004)
+  | rot(0, 0, -18)
+  | smooth(34, weighted=true)
+  | mat("mirror_chrome", color=(0.95, 0.97, 0.995), metallic=1.0, roughness=0.055, coat=0.45, coat_roughness=0.015)
+
+_screw_head = cyl(2.3, 1.4, segs=32, at=(4.9, -4.2, 43.5))
+_slot1 = box(2.8, 0.65, 1.2, at=(4.9, -4.2, 44.1))
+_slot2 = box(0.65, 2.8, 1.2, at=(4.9, -4.2, 44.1))
+top_screw = _screw_head
+  | cut(_slot1)
+  | cut(_slot2)
+  | rot(0, 0, btn_spin, pivot=(4.9, -4.2, 33.4))
+  | scale(s)
+  | move(-0.10, 0.0, 0.0004)
+  | rot(0, 0, -18)
+  | smooth(28)
+  | mat("brushed_steel", color=(0.84, 0.87, 0.91), metallic=1.0, roughness=0.18)
+
+bushing = cyl(4.85, 8.2, segs=48, axis=x, at=(13.6, 0, 9.5))
+  | scale(s)
+  | move(-0.10, 0.0, 0.0004)
+  | rot(0, 0, -18)
+  | smooth(36)
+  | mat("mirror_chrome", color=(0.94, 0.96, 0.99), metallic=1.0, roughness=0.042, coat=0.4)
+
+threads = thread(3.95, 4.45, 0.95, 6)
+  | rot(0, 90, 0)
+  | move(17.5, 0, 9.5)
+  | scale(s)
+  | move(-0.10, 0.0, 0.0004)
+  | rot(0, 0, -18)
+  | smooth(32)
+  | mat("mirror_chrome", color=(0.94, 0.96, 0.99), metallic=1.0, roughness=0.048, coat=0.35)
+
+washer = pipe(7.0, 4.05, 1.4, segs=48)
+  | rot(0, 90, 0)
+  | move(21.2 + wash_dx, 0, 9.5)
+  | scale(s)
+  | move(-0.10, 0.0, 0.0004)
+  | rot(0, 0, -18)
+  | smooth(32)
+  | mat("mirror_chrome", color=(0.95, 0.97, 0.995), metallic=1.0, roughness=0.038, coat=0.4)
+
+_hex_outer = cyl(6.4, 3.0, segs=6, axis=x, at=(23.8 + nut_dx, 0, 9.5))
+_hex_bore = cyl(3.1, 6.0, segs=32, axis=x, at=(23.8 + nut_dx, 0, 9.5))
+hex_nut = _hex_outer
+  | cut(_hex_bore)
+  | rot(nut_spin, 0, 0, pivot=(23.8 + nut_dx, 0, 9.5))
+  | scale(s)
+  | move(-0.10, 0.0, 0.0004)
+  | rot(0, 0, -18)
+  | smooth(28)
+  | mat("mirror_chrome", color=(0.95, 0.97, 0.995), metallic=1.0, roughness=0.038, coat=0.4)
+
+_post_shaft = cyl(3.0, 23.0, segs=44, axis=x, at=(21.0, 0, 9.5))
+_post_crown = cyl(3.3, 2.2, segs=44, axis=x, at=(32.6, 0, 9.5))
+_string_hole = cyl(1.25, 10.0, segs=24, axis=y, at=(30.0, 0, 9.5))
+string_post = _post_shaft
+  | add(_post_crown)
+  | cut(_string_hole)
+  | scale(s)
+  | move(-0.10, 0.0, 0.0004)
+  | rot(0, 0, -18)
+  | smooth(34)
+  | mat("mirror_chrome", color=(0.95, 0.97, 0.995), metallic=1.0, roughness=0.036, coat=0.45)
+
+# ------------------------------------------------------------------------------
+# 3. WET-MIRROR POLISHED BLACK OBSIDIAN PEDESTAL STAGE
+# ------------------------------------------------------------------------------
+obsidian_plinth = cyl(0.48, 0.045, segs=96, at=(0, 0, -0.0225))
+  | bevel(top_rim, 0.005, segs=3)
+  | smooth(35)
+  | mat("obsidian", color=(0.004, 0.005, 0.007), metallic=0.05, roughness=0.042, coat=0.92, coat_roughness=0.015, ior=1.56, micro_roughness=0.032)
+
+obsidian_base = cyl(0.62, 0.035, segs=96, at=(0, 0, -0.0625))
+  | bevel(top_rim, 0.005, segs=3)
+  | smooth(35)
+  | mat("obsidian_step", color=(0.003, 0.004, 0.006), metallic=0.04, roughness=0.055, coat=0.85, coat_roughness=0.02, ior=1.54, micro_roughness=0.035)
+
+mote_dz = t_safe * 0.06
+stardust_1 = sphere(0.0040, segs=8, at=(-0.45, 1.35, 0.34 + mote_dz))
+  | mat("mote", color=(0.9, 0.95, 1.0), emission=(0.92, 0.96, 1.0), emission_strength=6.0)
+stardust_2 = sphere(0.0035, segs=8, at=(0.52, 1.55, 0.48 + mote_dz * 0.8))
+  | mat("mote", color=(0.9, 0.95, 1.0), emission=(0.92, 0.96, 1.0), emission_strength=5.2)
+stardust_3 = sphere(0.0038, segs=8, at=(0.12, 1.75, 0.56 + mote_dz * 1.1))
+  | mat("mote", color=(0.9, 0.95, 1.0), emission=(0.96, 0.95, 0.92), emission_strength=4.8)
+stardust_4 = sphere(0.0032, segs=8, at=(-0.68, 1.65, 0.22 + mote_dz * 0.9))
+  | mat("mote", color=(0.9, 0.95, 1.0), emission=(0.88, 0.94, 1.0), emission_strength=4.6)
+
+# ------------------------------------------------------------------------------
+# 4. LUXURY OBSIDIAN STUDIO LIGHTING (Feathered Gradient Softboxes + Dynamic Sweep!)
+# ------------------------------------------------------------------------------
+world(color=(0.0022, 0.0028, 0.0040), strength=1.0)
+
+sw_x = lerp(-0.65, 0.55, smoothstep(0.0, 1.0, t_safe))
+sw_y = lerp(0.25, -0.48, smoothstep(0.0, 1.0, t_safe))
+light_area(pos=(sw_x, sw_y, 1.15), target=(0.0, 0.0, 0.24), width=1.95, height=0.52, color=(0.97, 0.985, 1.0), strength=10.5, gradient=true, visible=false)
+light_area(pos=(-1.25, -1.25, 0.68), target=(0.0, 0.0, 0.26), width=1.85, height=1.35, color=(0.94, 0.97, 1.0), strength=5.8, gradient=true, visible=false)
+light_area(pos=(0.0, -2.15, 0.88), target=(0.0, 0.0, 0.30), width=2.40, height=1.30, color=(0.92, 0.955, 1.0), strength=2.6, gradient=true, visible=false)
+light_area(pos=(1.15, -1.35, 0.58), target=(0.0, 0.0, 0.24), width=1.75, height=1.20, color=(0.90, 0.94, 0.99), strength=3.4, gradient=true, visible=false)
+light_area(pos=(1.05, 0.78, 0.92), target=(0.0, 0.0, 0.22), width=0.38, height=1.25, color=(0.86, 0.94, 1.0), strength=15.0, gradient=true, visible=false)
+light_area(pos=(-0.98, 0.92, 0.88), target=(0.0, 0.0, 0.30), width=0.42, height=1.20, color=(0.92, 0.96, 1.0), strength=13.0, gradient=true, visible=false)
+light_area(pos=(0.75, -0.88, 0.24), target=(0.0, 0.0, 0.16), width=0.80, height=0.32, color=(1.0, 0.91, 0.78), strength=3.0, gradient=true, visible=false)
+light_spot(pos=(-0.10, -0.22, 1.55), target=(0.0, 0.0, 0.0), color=(0.95, 0.975, 1.0), energy=16.0, angle=38, blend=0.88, radius=0.08)
+
+# ------------------------------------------------------------------------------
+# 5. MULTI-SHOT CINEMA CAMERA CHOREOGRAPHY
+# ------------------------------------------------------------------------------
+# Act 1 (0..4.5s): Sweeping 75° low-angle hero orbital reveal on obsidian plinth!
+s1_p = smoothstep(0.0, 1.0, u1)
+ang1 = lerp(rad(-128), rad(-58), s1_p)
+rad1 = lerp(1.78, 1.62, s1_p)
+c1_x = cos(ang1) * rad1
+c1_y = sin(ang1) * rad1
+c1_z = lerp(0.26, 0.42, s1_p)
+t1_x = 0.0
+t1_z = 0.21
+
+# Act 2 (4.5..8.0s): Macro glide on helical threads & animated hex nut locking!
+s2_p = smoothstep(0.0, 1.0, u2)
+c2_x = lerp(0.46, -0.02, s2_p)
+c2_y = lerp(-0.78, -0.82, s2_p)
+c2_z = lerp(0.28, 0.18, s2_p)
+t2_x = lerp(0.14, 0.08, s2_p)
+t2_z = 0.10
+
+# Act 3 (8.0..12.0s): Regal pullback placing M-1803S gracefully left for Parisian End Card!
+s3_p = smoothstep(0.0, 1.0, u3)
+c3_x = lerp(-0.68, -0.78, s3_p)
+c3_y = lerp(-1.68, -1.86, s3_p)
+c3_z = lerp(0.36, 0.40, s3_p)
+t3_x = lerp(0.22, 0.25, s3_p)
+t3_z = 0.21
+
+cx = c1_x * in_act1 + c2_x * in_act2 + c3_x * in_act3
+cy = c1_y * in_act1 + c2_y * in_act2 + c3_y * in_act3
+cz = c1_z * in_act1 + c2_z * in_act2 + c3_z * in_act3
+tx = t1_x * in_act1 + t2_x * in_act2 + t3_x * in_act3
+tz = t1_z * in_act1 + t2_z * in_act2 + t3_z * in_act3
+lens_v = 56.0 * in_act1 + 76.0 * in_act2 + 58.0 * in_act3
+fstop_v = 6.0 * in_act1 + 4.2 * in_act2 + 7.0 * in_act3
+
+camera(pos=(cx, cy, cz), target=(tx, 0.0, tz), lens=lens_v, fstop=fstop_v, blades=9)
+
+# ------------------------------------------------------------------------------
+# 6. POST-PROCESSING & LUXURY TYPOGRAPHY
+# ------------------------------------------------------------------------------
+fade_in = smoothstep(0.0, 0.45, sec)
+fade_out = 1.0 - smoothstep(11.1, 12.0, sec)
+post(
+  exposure=0.14,
+  contrast=1.08,
+  streaks=0.45,
+  streaks_threshold=3.2,
+  streaks_count=4,
+  streaks_angle=32,
+  bloom=0.14,
+  bloom_threshold=1.8,
+  bloom_radius=16,
+  denoise=true,
+  vignette=0.15,
+  fade=fade_in * fade_out
+)
+
+ec_alpha = smoothstep(8.3, 9.2, sec) * (1.0 - smoothstep(11.1, 11.9, sec))
+title(
+  eyebrow="EST. 1998  ·  HAUTE HARDWARE",
+  text="RISING GUITAR",
+  subtitle="M — 1803S",
+  caption="LOCKING  ·  PRECISION  ·  CRAFT",
+  footer="WWW.RISINGGUITAR.COM",
+  x=0.69,
+  y=0.49,
+  alpha=ec_alpha,
+  color=(0.94, 0.96, 0.99),
+  divider=true
+)
+
+# ------------------------------------------------------------------------------
+# 7. BEAT-SYNCED PROCEDURAL 48kHz LUXURY SOUNDTRACK
+# ------------------------------------------------------------------------------
+audio_pad(root=73.42, gain=1.0)
+audio_impact(at=0.05, gain=0.30)
+audio_chime(at=0.20, freq=880.0, pan=-0.30)
+audio_click(at=1.45, gain=0.22)
+audio_chime(at=1.48, freq=1318.51, pan=0.30)
+audio_riser(at=3.15, dur=0.90, gain=0.14)
+audio_click(at=3.15, gain=0.24)
+audio_impact(at=3.15, gain=0.38)
+audio_chime(at=3.20, freq=1760.00, pan=0.0)
+audio_riser(at=4.50, dur=0.95, gain=0.12)
+audio_impact(at=4.50, gain=0.32)
+audio_click(at=7.30, gain=0.26)
+audio_chime(at=7.32, freq=2217.46, pan=0.25)
+audio_riser(at=8.00, dur=1.0, gain=0.14)
+audio_impact(at=8.00, gain=0.36)
+audio_chime(at=8.15, freq=1174.66, pan=0.0)
+audio_chime(at=8.95, freq=1760.00, pan=0.28)

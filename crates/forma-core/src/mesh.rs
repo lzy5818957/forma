@@ -8,12 +8,34 @@ use std::collections::{BTreeMap, HashMap};
 
 pub type LineageId = u64;
 
+fn default_coat_roughness() -> f32 {
+    0.02
+}
+
+fn default_ior() -> f32 {
+    1.5
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Material {
     pub name: String,
     pub color: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,
+    #[serde(default)]
+    pub emission: [f32; 3],
+    #[serde(default)]
+    pub emission_strength: f32,
+    #[serde(default)]
+    pub coat: f32,
+    #[serde(default = "default_coat_roughness")]
+    pub coat_roughness: f32,
+    #[serde(default = "default_ior")]
+    pub ior: f32,
+    #[serde(default)]
+    pub transmission: f32,
+    #[serde(default)]
+    pub micro_roughness: f32,
 }
 
 impl Default for Material {
@@ -23,6 +45,13 @@ impl Default for Material {
             color: [0.78, 0.80, 0.84, 1.0],
             metallic: 0.1,
             roughness: 0.55,
+            emission: [0.0, 0.0, 0.0],
+            emission_strength: 0.0,
+            coat: 0.0,
+            coat_roughness: 0.02,
+            ior: 1.5,
+            transmission: 0.0,
+            micro_roughness: 0.0,
         }
     }
 }

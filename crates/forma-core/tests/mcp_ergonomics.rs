@@ -162,6 +162,7 @@ fn make_two_colored_parts_scene() -> Scene {
             color: [0.95, 0.12, 0.12, 1.0],
             metallic: 0.1,
             roughness: 0.5,
+            ..Default::default()
         },
         None,
     );
@@ -175,6 +176,7 @@ fn make_two_colored_parts_scene() -> Scene {
             color: [0.12, 0.90, 0.18, 1.0],
             metallic: 0.1,
             roughness: 0.5,
+            ..Default::default()
         },
         None,
     );

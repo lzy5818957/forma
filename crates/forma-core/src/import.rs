@@ -425,6 +425,16 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
             let Some(pos_acc_i) = prim.get("attributes").and_then(|a| a.get("POSITION")).and_then(|v| v.as_u64()) else {
                 continue;
             };
+            if prim
+                .get("extensions")
+                .and_then(|e| e.get("KHR_draco_mesh_compression"))
+                .is_some()
+            {
+                return Err(
+                    "GLB uses KHR_draco_mesh_compression (not supported by Forma's zero-dep pure-Rust loader); decompress first (e.g. `gltf-transform copy in.glb out.glb` or re-export without Draco)"
+                        .into(),
+                );
+            }
             let pos_acc = accessors.get(pos_acc_i as usize).ok_or("GLB POSITION accessor OOB")?;
             let pos_bv_i = pos_acc.get("bufferView").and_then(|v| v.as_u64()).ok_or("GLB POSITION missing bufferView")? as usize;
             let pos_bv = buffer_views.get(pos_bv_i).ok_or("GLB POSITION bufferView OOB")?;
@@ -494,7 +504,26 @@ pub fn read_glb_bytes_with_opts(bytes: &[u8], yup_override: Option<bool>) -> Res
                     let roughness = pbr.and_then(|p| p.get("roughnessFactor")).and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
                     let name = mval.get("name").and_then(|v| v.as_str()).unwrap_or("imported_mat").to_string();
                     let slot = out.materials.len() as u16;
-                    out.materials.push(Material { name, color: col, metallic, roughness });
+                    let emissive = mval
+                        .get("emissiveFactor")
+                        .and_then(|v| v.as_array())
+                        .filter(|a| a.len() >= 3)
+                        .map(|a| [
+                            a[0].as_f64().unwrap_or(0.0) as f32,
+                            a[1].as_f64().unwrap_or(0.0) as f32,
+                            a[2].as_f64().unwrap_or(0.0) as f32,
+                        ])
+                        .unwrap_or([0.0, 0.0, 0.0]);
+                    let em_str = if emissive[0] + emissive[1] + emissive[2] > 1e-4 { 1.0 } else { 0.0 };
+                    out.materials.push(Material {
+                        name,
+                        color: col,
+                        metallic,
+                        roughness,
+                        emission: emissive,
+                        emission_strength: em_str,
+                        ..Default::default()
+                    });
                     mat_map.insert(mi, slot);
                     Some(slot)
                 });

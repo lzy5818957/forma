@@ -1,0 +1,921 @@
+//! Zero-dependency native Apple Metal GPU compute backend for Forma's path tracer & denoiser.
+//!
+//! Links directly against macOS's built-in `Metal.framework` + `Foundation.framework` + `libobjc`
+//! (zero external crates, ~25 KB binary impact!). Enumerates ALL Metal GPUs via `MTLCopyAllDevices()`
+//! and saturates every GPU core in parallel using Apple Silicon unified shared memory (`StorageModeShared`).
+
+#![cfg(target_os = "macos")]
+
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::sync::OnceLock;
+
+pub type Id = *mut c_void;
+pub type Sel = *mut c_void;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MTLSize {
+    pub width: usize,
+    pub height: usize,
+    pub depth: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GpuBvhNode {
+    pub bmin: [f32; 3],
+    pub left_or_first: u32,
+    pub bmax: [f32; 3],
+    pub count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GpuTri {
+    pub p0: [f32; 3],
+    pub mat_idx: u32,
+    pub e1: [f32; 3],
+    pub edge_mask: u32,
+    pub e2: [f32; 3],
+    pub is_stage: u32,
+    pub n0: [f32; 3],
+    pub _p0: f32,
+    pub n1: [f32; 3],
+    pub _p1: f32,
+    pub n2: [f32; 3],
+    pub _p2: f32,
+    pub gn: [f32; 3],
+    pub _p3: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GpuMat {
+    pub color: [f32; 4],
+    pub emission: [f32; 3],
+    pub emission_strength: f32,
+    pub metallic: f32,
+    pub roughness: f32,
+    pub coat: f32,
+    pub coat_roughness: f32,
+    pub ior: f32,
+    pub transmission: f32,
+    pub micro_roughness: f32,
+    pub _pad: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GpuAreaLight {
+    pub pos: [f32; 3],
+    pub half_w: f32,
+    pub right: [f32; 3],
+    pub half_h: f32,
+    pub up: [f32; 3],
+    pub area: f32,
+    pub normal: [f32; 3],
+    pub strength: f32,
+    pub color: [f32; 3],
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GpuSpotLight {
+    pub pos: [f32; 3],
+    pub energy: f32,
+    pub dir: [f32; 3],
+    pub cos_outer: f32,
+    pub color: [f32; 3],
+    pub cos_inner: f32,
+    pub radius: f32,
+    pub _p0: f32,
+    pub _p1: f32,
+    pub _p2: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GpuPointLight {
+    pub pos: [f32; 3],
+    pub energy: f32,
+    pub color: [f32; 3],
+    pub radius: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GpuParams {
+    pub cam_pos: [f32; 3],
+    pub half_w: f32,
+    pub cam_fwd: [f32; 3],
+    pub half_h: f32,
+    pub cam_right: [f32; 3],
+    pub focus_dist: f32,
+    pub cam_up: [f32; 3],
+    pub lens_radius: f32,
+    pub world_col: [f32; 3],
+    pub ao_dist: f32,
+    pub width: u32,
+    pub height: u32,
+    pub y_offset: u32,
+    pub y_count: u32,
+    pub spp: u32,
+    pub mode: u32,
+    pub max_bounces: u32,
+    pub blades: u32,
+    pub n_areas: u32,
+    pub n_spots: u32,
+    pub n_points: u32,
+    pub seed_offset: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DenoiseParams {
+    width: u32,
+    height: u32,
+    step: i32,
+    c_phi: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PostFxParams {
+    w: u32,
+    h: u32,
+    dw: u32,
+    dh: u32,
+    streaks_threshold: f32,
+    streaks_strength: f32,
+    bloom_threshold: f32,
+    bloom_strength: f32,
+    bloom_sigma2: f32,
+    bloom_rad: i32,
+    exposure_mul: f32,
+    contrast: f32,
+    vignette: f32,
+    fade: f32,
+    streak_dir_x: f32,
+    streak_dir_y: f32,
+    streak_step: f32,
+    streak_gain: f32,
+    horiz: u32,
+    accumulate: u32,
+}
+
+const METAL_SHADER_SRC: &str = include_str!("pathtrace.metal");
+
+#[link(name = "Metal", kind = "framework")]
+#[link(name = "Foundation", kind = "framework")]
+#[link(name = "objc")]
+extern "C" {
+    fn MTLCopyAllDevices() -> Id;
+    fn MTLCreateSystemDefaultDevice() -> Id;
+    fn objc_getClass(name: *const c_char) -> Id;
+    fn sel_registerName(name: *const c_char) -> Sel;
+    fn objc_msgSend();
+    fn objc_autoreleasePoolPush() -> Id;
+    fn objc_autoreleasePoolPop(pool: Id);
+}
+
+#[inline]
+unsafe fn sel(name: &str) -> Sel {
+    let cs = CString::new(name).unwrap();
+    sel_registerName(cs.as_ptr())
+}
+
+#[inline]
+unsafe fn msg0(obj: Id, s: &str) -> Id {
+    let f: unsafe extern "C" fn(Id, Sel) -> Id = std::mem::transmute(objc_msgSend as *const ());
+    f(obj, sel(s))
+}
+
+#[inline]
+unsafe fn msg0_void(obj: Id, s: &str) {
+    let f: unsafe extern "C" fn(Id, Sel) = std::mem::transmute(objc_msgSend as *const ());
+    f(obj, sel(s));
+}
+
+#[inline]
+unsafe fn msg0_usize(obj: Id, s: &str) -> usize {
+    let f: unsafe extern "C" fn(Id, Sel) -> usize = std::mem::transmute(objc_msgSend as *const ());
+    f(obj, sel(s))
+}
+
+#[inline]
+unsafe fn msg0_cstr(obj: Id, s: &str) -> *const c_char {
+    let f: unsafe extern "C" fn(Id, Sel) -> *const c_char = std::mem::transmute(objc_msgSend as *const ());
+    f(obj, sel(s))
+}
+
+#[inline]
+unsafe fn msg1_id(obj: Id, s: &str, a: Id) -> Id {
+    let f: unsafe extern "C" fn(Id, Sel, Id) -> Id = std::mem::transmute(objc_msgSend as *const ());
+    f(obj, sel(s), a)
+}
+
+#[inline]
+unsafe fn msg1_void_id(obj: Id, s: &str, a: Id) {
+    let f: unsafe extern "C" fn(Id, Sel, Id) = std::mem::transmute(objc_msgSend as *const ());
+    f(obj, sel(s), a);
+}
+
+#[inline]
+unsafe fn msg1_usize_id(obj: Id, s: &str, idx: usize) -> Id {
+    let f: unsafe extern "C" fn(Id, Sel, usize) -> Id = std::mem::transmute(objc_msgSend as *const ());
+    f(obj, sel(s), idx)
+}
+
+unsafe fn nsstring(s: &str) -> Id {
+    let cls = objc_getClass(c"NSString".as_ptr());
+    let cs = CString::new(s).unwrap();
+    let f: unsafe extern "C" fn(Id, Sel, *const c_char) -> Id =
+        std::mem::transmute(objc_msgSend as *const ());
+    f(cls, sel("stringWithUTF8String:"), cs.as_ptr())
+}
+
+unsafe fn nserror_desc(err: Id) -> String {
+    if err.is_null() {
+        return "unknown Metal error".into();
+    }
+    let desc = msg0(err, "localizedDescription");
+    if desc.is_null() {
+        return "unknown Metal error".into();
+    }
+    let ptr = msg0_cstr(desc, "UTF8String");
+    if ptr.is_null() {
+        return "unknown Metal error".into();
+    }
+    CStr::from_ptr(ptr).to_string_lossy().into_owned()
+}
+
+unsafe fn new_buffer_bytes<T>(dev: Id, slice: &[T]) -> Result<Id, String> {
+    let byte_len = (slice.len() * std::mem::size_of::<T>()).max(16);
+    let buf = if slice.is_empty() {
+        let f: unsafe extern "C" fn(Id, Sel, usize, usize) -> Id =
+            std::mem::transmute(objc_msgSend as *const ());
+        f(dev, sel("newBufferWithLength:options:"), byte_len, 0) // MTLResourceStorageModeShared = 0
+    } else {
+        let f: unsafe extern "C" fn(Id, Sel, *const c_void, usize, usize) -> Id =
+            std::mem::transmute(objc_msgSend as *const ());
+        f(dev, sel("newBufferWithBytes:length:options:"), slice.as_ptr() as *const c_void, byte_len, 0)
+    };
+    if buf.is_null() {
+        return Err(format!("MTLDevice failed to allocate {byte_len}-byte shared buffer"));
+    }
+    Ok(buf)
+}
+
+unsafe fn new_buffer_empty(dev: Id, byte_len: usize) -> Result<Id, String> {
+    let len = byte_len.max(16);
+    let f: unsafe extern "C" fn(Id, Sel, usize, usize) -> Id =
+        std::mem::transmute(objc_msgSend as *const ());
+    let buf = f(dev, sel("newBufferWithLength:options:"), len, 0);
+    if buf.is_null() {
+        return Err(format!("MTLDevice failed to allocate {len}-byte output buffer"));
+    }
+    Ok(buf)
+}
+
+unsafe fn set_buffer(enc: Id, buf: Id, offset: usize, index: usize) {
+    let f: unsafe extern "C" fn(Id, Sel, Id, usize, usize) =
+        std::mem::transmute(objc_msgSend as *const ());
+    f(enc, sel("setBuffer:offset:atIndex:"), buf, offset, index);
+}
+
+unsafe fn set_bytes<T>(enc: Id, val: &T, index: usize) {
+    let f: unsafe extern "C" fn(Id, Sel, *const c_void, usize, usize) =
+        std::mem::transmute(objc_msgSend as *const ());
+    f(enc, sel("setBytes:length:atIndex:"), val as *const T as *const c_void, std::mem::size_of::<T>(), index);
+}
+
+unsafe fn dispatch_threads(enc: Id, grid: MTLSize, tg: MTLSize) {
+    let f: unsafe extern "C" fn(Id, Sel, MTLSize, MTLSize) =
+        std::mem::transmute(objc_msgSend as *const ());
+    f(enc, sel("dispatchThreads:threadsPerThreadgroup:"), grid, tg);
+}
+
+struct MetalDeviceCtx {
+    name: String,
+    device: Id,
+    queue: Id,
+    pso_trace: Id,
+    pso_denoise: Id,
+    pso_extract: Id,
+    pso_streak: Id,
+    pso_bloom: Id,
+    pso_agx: Id,
+}
+
+// Metal devices, queues, and compute pipeline states are explicitly thread-safe per Apple docs.
+unsafe impl Send for MetalDeviceCtx {}
+unsafe impl Sync for MetalDeviceCtx {}
+
+struct MetalEngine {
+    devices: Vec<MetalDeviceCtx>,
+}
+
+unsafe impl Send for MetalEngine {}
+unsafe impl Sync for MetalEngine {}
+
+static METAL_ENGINE: OnceLock<Result<MetalEngine, String>> = OnceLock::new();
+
+unsafe fn make_pso(dev: Id, lib: Id, fn_name: &str, dev_name: &str) -> Result<Id, String> {
+    let fn_ns = nsstring(fn_name);
+    let f = msg1_id(lib, "newFunctionWithName:", fn_ns);
+    if f.is_null() {
+        return Err(format!("Metal kernel function '{fn_name}' missing on {dev_name}"));
+    }
+    let new_pso: unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> Id =
+        std::mem::transmute(objc_msgSend as *const ());
+    let mut err: Id = std::ptr::null_mut();
+    let pso = new_pso(dev, sel("newComputePipelineStateWithFunction:error:"), f, &mut err);
+    msg0_void(f, "release");
+    if pso.is_null() {
+        return Err(format!("Metal PSO '{fn_name}' failed on {dev_name}: {}", nserror_desc(err)));
+    }
+    Ok(pso)
+}
+
+fn init_metal_engine() -> Result<MetalEngine, String> {
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let res = (|| -> Result<MetalEngine, String> {
+            let mut raw_devs: Vec<Id> = Vec::new();
+            let arr = MTLCopyAllDevices();
+            if !arr.is_null() {
+                let cnt = msg0_usize(arr, "count");
+                for i in 0..cnt {
+                    let d = msg1_usize_id(arr, "objectAtIndex:", i);
+                    if !d.is_null() {
+                        msg0(d, "retain");
+                        raw_devs.push(d);
+                    }
+                }
+                msg0_void(arr, "release");
+            }
+            if raw_devs.is_empty() {
+                let d = MTLCreateSystemDefaultDevice();
+                if !d.is_null() {
+                    raw_devs.push(d);
+                }
+            }
+            if raw_devs.is_empty() {
+                return Err("no Metal GPU devices available".into());
+            }
+
+            let src_ns = nsstring(METAL_SHADER_SRC);
+
+            let mut contexts = Vec::new();
+            for dev in raw_devs {
+                let name_ns = msg0(dev, "name");
+                let name_ptr = if !name_ns.is_null() {
+                    msg0_cstr(name_ns, "UTF8String")
+                } else {
+                    std::ptr::null()
+                };
+                let name = if !name_ptr.is_null() {
+                    CStr::from_ptr(name_ptr).to_string_lossy().into_owned()
+                } else {
+                    "Metal GPU".into()
+                };
+
+                let mut err: Id = std::ptr::null_mut();
+                let new_lib: unsafe extern "C" fn(Id, Sel, Id, Id, *mut Id) -> Id =
+                    std::mem::transmute(objc_msgSend as *const ());
+                let lib = new_lib(
+                    dev,
+                    sel("newLibraryWithSource:options:error:"),
+                    src_ns,
+                    std::ptr::null_mut(),
+                    &mut err,
+                );
+                if lib.is_null() {
+                    return Err(format!("Metal shader compile failed on {name}: {}", nserror_desc(err)));
+                }
+
+                let pso_trace = make_pso(dev, lib, "kernel_pathtrace", &name)?;
+                let pso_denoise = make_pso(dev, lib, "kernel_atrous_denoise", &name)?;
+                let pso_extract = make_pso(dev, lib, "kernel_postfx_extract", &name)?;
+                let pso_streak = make_pso(dev, lib, "kernel_kawase_streak", &name)?;
+                let pso_bloom = make_pso(dev, lib, "kernel_bloom_sep", &name)?;
+                let pso_agx = make_pso(dev, lib, "kernel_agx_tonemap", &name)?;
+                msg0_void(lib, "release");
+
+                let queue = msg0(dev, "newCommandQueue");
+                if queue.is_null() {
+                    return Err(format!("Metal commandQueue creation failed on {name}"));
+                }
+
+                contexts.push(MetalDeviceCtx {
+                    name,
+                    device: dev,
+                    queue,
+                    pso_trace,
+                    pso_denoise,
+                    pso_extract,
+                    pso_streak,
+                    pso_bloom,
+                    pso_agx,
+                });
+            }
+            Ok(MetalEngine { devices: contexts })
+        })();
+        objc_autoreleasePoolPop(pool);
+        res
+    }
+}
+
+unsafe fn safe_tg(pso: Id, pref_w: usize, pref_h: usize) -> MTLSize {
+    let max_tg = msg0_usize(pso, "maxTotalThreadsPerThreadgroup").max(32);
+    let tw = pref_w.min(max_tg);
+    let th = (max_tg / tw).clamp(1, pref_h);
+    MTLSize {
+        width: tw,
+        height: th,
+        depth: 1,
+    }
+}
+
+/// Encode 4-pass GPU A-Trous Denoise + Kawase Starlight Glare + Separable Gaussian Bloom + AgX sRGB8
+/// directly into `cmd` on `ctx`! Returns allocated temp buffers (caller releases after waitUntilCompleted)
+/// and the final compact `out_rgb` (`w * h * 3` bytes) buffer.
+#[allow(clippy::too_many_arguments)]
+unsafe fn encode_gpu_postfx_pipeline(
+    ctx: &MetalDeviceCtx,
+    cmd: Id,
+    b_hdr_in: Id,
+    b_alb: Id,
+    b_nrm: Id,
+    w: usize,
+    h: usize,
+    post: &crate::studio::PostConfig,
+    fade: f32,
+) -> Result<(Id, Vec<Id>), String> {
+    let dev = ctx.device;
+    let mut temp_bufs: Vec<Id> = Vec::new();
+    let grid_full = MTLSize { width: w, height: h, depth: 1 };
+
+    // 1. Optional 4-pass Joint-Bilateral A-Trous Denoise on GPU
+    let mut active_hdr = b_hdr_in;
+    if post.denoise {
+        let hdr_bytes = w * h * std::mem::size_of::<[f32; 4]>();
+        let b_hdr_b = new_buffer_empty(dev, hdr_bytes)?;
+        temp_bufs.push(b_hdr_b);
+        let tg_dn = safe_tg(ctx.pso_denoise, 16, 16);
+        let steps = [1i32, 2, 4, 8];
+        let mut src_b = b_hdr_in;
+        let mut dst_b = b_hdr_b;
+        for (iter, &step) in steps.iter().enumerate() {
+            let enc = msg0(cmd, "computeCommandEncoder");
+            msg1_void_id(enc, "setComputePipelineState:", ctx.pso_denoise);
+            let dp = DenoiseParams {
+                width: w as u32,
+                height: h as u32,
+                step,
+                c_phi: 0.55 / (1.0 + iter as f32 * 0.55),
+            };
+            set_buffer(enc, src_b, 0, 0);
+            set_buffer(enc, b_alb, 0, 1);
+            set_buffer(enc, b_nrm, 0, 2);
+            set_buffer(enc, dst_b, 0, 3);
+            set_bytes(enc, &dp, 4);
+            dispatch_threads(enc, grid_full, tg_dn);
+            msg0_void(enc, "endEncoding");
+            std::mem::swap(&mut src_b, &mut dst_b);
+        }
+        active_hdr = src_b;
+    }
+
+    // 2. Half-res optical glare & bloom buffers
+    let dw = (w / 2).max(1);
+    let dh = (h / 2).max(1);
+    let half_bytes = dw * dh * std::mem::size_of::<[f32; 4]>();
+    let grid_half = MTLSize { width: dw, height: dh, depth: 1 };
+
+    let want_streaks = post.streaks_strength > 1e-4 && post.streaks_count > 0;
+    let want_bloom = post.bloom_strength > 1e-4;
+    let rays = post.streaks_count.clamp(2, 8);
+    let scale_px = (post.bloom_radius * (w as f32 / 1920.0) * 0.5).clamp(2.0, 28.0);
+    let bloom_rad = (scale_px * 2.2).ceil() as i32;
+    let bloom_sigma2 = 2.0 * scale_px * scale_px;
+
+    let mut pf = PostFxParams {
+        w: w as u32,
+        h: h as u32,
+        dw: dw as u32,
+        dh: dh as u32,
+        streaks_threshold: post.streaks_threshold.max(0.5),
+        streaks_strength: if want_streaks { post.streaks_strength } else { 0.0 },
+        bloom_threshold: post.bloom_threshold.max(0.1),
+        bloom_strength: if want_bloom { post.bloom_strength } else { 0.0 },
+        bloom_sigma2,
+        bloom_rad,
+        exposure_mul: 2.0f32.powf(post.exposure),
+        contrast: post.contrast,
+        vignette: post.vignette,
+        fade,
+        streak_dir_x: 1.0,
+        streak_dir_y: 0.0,
+        streak_step: 1.0,
+        streak_gain: post.streaks_strength * (1.2 / rays as f32),
+        horiz: 1,
+        accumulate: 0,
+    };
+
+    let b_streak_acc = new_buffer_empty(dev, if want_streaks { half_bytes } else { 16 })?;
+    let b_bloom_a = new_buffer_empty(dev, if want_bloom { half_bytes } else { 16 })?;
+    temp_bufs.push(b_streak_acc);
+    temp_bufs.push(b_bloom_a);
+
+    if want_streaks || want_bloom {
+        let b_streak_peaks = new_buffer_empty(dev, if want_streaks { half_bytes } else { 16 })?;
+        temp_bufs.push(b_streak_peaks);
+
+        // Extract bright highlights for streaks + bloom + zero streak_acc
+        let enc = msg0(cmd, "computeCommandEncoder");
+        msg1_void_id(enc, "setComputePipelineState:", ctx.pso_extract);
+        set_buffer(enc, active_hdr, 0, 0);
+        set_buffer(enc, b_streak_peaks, 0, 1);
+        set_buffer(enc, b_streak_acc, 0, 2);
+        set_buffer(enc, b_bloom_a, 0, 3);
+        set_bytes(enc, &pf, 4);
+        dispatch_threads(enc, grid_half, safe_tg(ctx.pso_extract, 16, 16));
+        msg0_void(enc, "endEncoding");
+
+        // Kawase iterative 4-tap diamond starlight glare
+        if want_streaks {
+            let b_ping = new_buffer_empty(dev, half_bytes)?;
+            let b_pong = new_buffer_empty(dev, half_bytes)?;
+            temp_bufs.push(b_ping);
+            temp_bufs.push(b_pong);
+            let tg_st = safe_tg(ctx.pso_streak, 16, 16);
+            let base_ang = post.streaks_angle_deg.to_radians();
+            for r in 0..rays {
+                let ang = base_ang + (r as f32) * std::f32::consts::TAU / (rays as f32);
+                pf.streak_dir_x = ang.cos();
+                pf.streak_dir_y = ang.sin();
+
+                // Pass 0: peaks -> ping (step 1)
+                pf.streak_step = 1.0;
+                pf.accumulate = 0;
+                let e0 = msg0(cmd, "computeCommandEncoder");
+                msg1_void_id(e0, "setComputePipelineState:", ctx.pso_streak);
+                set_buffer(e0, b_streak_peaks, 0, 0);
+                set_buffer(e0, b_ping, 0, 1);
+                set_bytes(e0, &pf, 2);
+                dispatch_threads(e0, grid_half, tg_st);
+                msg0_void(e0, "endEncoding");
+
+                // Pass 1: ping -> pong (step 4)
+                pf.streak_step = 4.0;
+                let e1 = msg0(cmd, "computeCommandEncoder");
+                msg1_void_id(e1, "setComputePipelineState:", ctx.pso_streak);
+                set_buffer(e1, b_ping, 0, 0);
+                set_buffer(e1, b_pong, 0, 1);
+                set_bytes(e1, &pf, 2);
+                dispatch_threads(e1, grid_half, tg_st);
+                msg0_void(e1, "endEncoding");
+
+                // Pass 2: pong +=> streak_acc (step 16, direct accumulate!)
+                pf.streak_step = 16.0;
+                pf.accumulate = 1;
+                let e2 = msg0(cmd, "computeCommandEncoder");
+                msg1_void_id(e2, "setComputePipelineState:", ctx.pso_streak);
+                set_buffer(e2, b_pong, 0, 0);
+                set_buffer(e2, b_streak_acc, 0, 1);
+                set_bytes(e2, &pf, 2);
+                dispatch_threads(e2, grid_half, tg_st);
+                msg0_void(e2, "endEncoding");
+            }
+        }
+
+        // Separable Gaussian Bloom (H + V)
+        if want_bloom {
+            let b_bloom_b = new_buffer_empty(dev, half_bytes)?;
+            temp_bufs.push(b_bloom_b);
+            let tg_bl = safe_tg(ctx.pso_bloom, 16, 16);
+
+            pf.horiz = 1;
+            let eh = msg0(cmd, "computeCommandEncoder");
+            msg1_void_id(eh, "setComputePipelineState:", ctx.pso_bloom);
+            set_buffer(eh, b_bloom_a, 0, 0);
+            set_buffer(eh, b_bloom_b, 0, 1);
+            set_bytes(eh, &pf, 2);
+            dispatch_threads(eh, grid_half, tg_bl);
+            msg0_void(eh, "endEncoding");
+
+            pf.horiz = 0;
+            let ev = msg0(cmd, "computeCommandEncoder");
+            msg1_void_id(ev, "setComputePipelineState:", ctx.pso_bloom);
+            set_buffer(ev, b_bloom_b, 0, 0);
+            set_buffer(ev, b_bloom_a, 0, 1);
+            set_bytes(ev, &pf, 2);
+            dispatch_threads(ev, grid_half, tg_bl);
+            msg0_void(ev, "endEncoding");
+        }
+    }
+
+    // 3. Final AgX Filmic Tonemapping + Vignette + Fade + compact sRGB8 packing!
+    let b_out_rgb = new_buffer_empty(dev, w * h * 3)?;
+    temp_bufs.push(b_out_rgb);
+    let enc = msg0(cmd, "computeCommandEncoder");
+    msg1_void_id(enc, "setComputePipelineState:", ctx.pso_agx);
+    set_buffer(enc, active_hdr, 0, 0);
+    set_buffer(enc, b_streak_acc, 0, 1);
+    set_buffer(enc, b_bloom_a, 0, 2);
+    set_buffer(enc, b_out_rgb, 0, 3);
+    set_bytes(enc, &pf, 4);
+    dispatch_threads(enc, grid_full, safe_tg(ctx.pso_agx, 16, 16));
+    msg0_void(enc, "endEncoding");
+
+    Ok((b_out_rgb, temp_bufs))
+}
+
+/// Returns human-readable summary of all active Metal GPUs (e.g. `"Apple M5 Max (1 Metal GPU)"`).
+pub fn metal_device_summary() -> Option<String> {
+    let eng = METAL_ENGINE.get_or_init(init_metal_engine).as_ref().ok()?;
+    let names: Vec<&str> = eng.devices.iter().map(|d| d.name.as_str()).collect();
+    Some(format!("{} ({} Metal GPU{})", names.join(" + "), names.len(), if names.len() > 1 { "s" } else { "" }))
+}
+
+/// End-to-end 100% GPU rendering across ALL available Metal GPUs:
+/// Path Tracing -> 4-Pass GPU A-Trous Denoise -> GPU Kawase Starlight Glare -> GPU Bloom -> GPU AgX -> sRGB8!
+#[allow(clippy::too_many_arguments)]
+pub fn render_metal_gpu_rgb(
+    nodes: &[GpuBvhNode],
+    tris: &[GpuTri],
+    mats: &[GpuMat],
+    areas: &[GpuAreaLight],
+    spots: &[GpuSpotLight],
+    points: &[GpuPointLight],
+    base_params: GpuParams,
+    post: &crate::studio::PostConfig,
+    fade: f32,
+) -> Result<Vec<u8>, String> {
+    let eng = METAL_ENGINE
+        .get_or_init(init_metal_engine)
+        .as_ref()
+        .map_err(|e| e.clone())?;
+
+    let w = base_params.width as usize;
+    let h = base_params.height as usize;
+    let n_devs = eng.devices.len();
+
+    // Fast path (single GPU, e.g. Apple M1..M5 Max): ENTIRE pipeline executes in ONE Metal command buffer
+    // with ZERO intermediate float4 readbacks! Only compact w*h*3 sRGB8 bytes are read from unified memory!
+    if n_devs == 1 {
+        return dispatch_single_gpu_full(
+            &eng.devices[0],
+            nodes,
+            tris,
+            mats,
+            areas,
+            spots,
+            points,
+            base_params,
+            post,
+            fade,
+        );
+    }
+
+    // Multi-GPU path (e.g. Mac Pro with 2+ GPUs): trace scanline bands in parallel across ALL GPUs,
+    // then run full-frame GPU A-Trous Denoise + GPU Glare + GPU Bloom + GPU AgX on GPU 0!
+    let total_px = w * h;
+    let mut hdr_all = vec![[0.0f32; 4]; total_px];
+    let mut alb_all = vec![[0.0f32; 4]; total_px];
+    let mut nrm_all = vec![[0.0f32; 4]; total_px];
+
+    let rows_per_gpu = h.div_ceil(n_devs);
+    let results: Vec<Result<(usize, usize, Vec<[f32; 4]>, Vec<[f32; 4]>, Vec<[f32; 4]>), String>> =
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(n_devs);
+            for (gi, ctx) in eng.devices.iter().enumerate() {
+                let y_start = gi * rows_per_gpu;
+                if y_start >= h {
+                    continue;
+                }
+                let y_end = (y_start + rows_per_gpu).min(h);
+                let y_count = y_end - y_start;
+                let mut p = base_params;
+                p.y_offset = y_start as u32;
+                p.y_count = y_count as u32;
+                handles.push(scope.spawn(move || {
+                    dispatch_trace_band(ctx, nodes, tris, mats, areas, spots, points, p)
+                        .map(|(hc, ac, nc)| (y_start, y_count, hc, ac, nc))
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+
+    for res in results {
+        let (y_start, y_count, hc, ac, nc) = res?;
+        let dst = y_start * w;
+        let len = y_count * w;
+        hdr_all[dst..dst + len].copy_from_slice(&hc);
+        alb_all[dst..dst + len].copy_from_slice(&ac);
+        nrm_all[dst..dst + len].copy_from_slice(&nc);
+    }
+
+    // Run full-frame GPU Denoise + Glare + Bloom + AgX on GPU 0
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let res = (|| -> Result<Vec<u8>, String> {
+            let ctx = &eng.devices[0];
+            let b_hdr = new_buffer_bytes(ctx.device, &hdr_all)?;
+            let b_alb = new_buffer_bytes(ctx.device, &alb_all)?;
+            let b_nrm = new_buffer_bytes(ctx.device, &nrm_all)?;
+            let cmd = msg0(ctx.queue, "commandBuffer");
+            let (b_rgb, temps) = encode_gpu_postfx_pipeline(ctx, cmd, b_hdr, b_alb, b_nrm, w, h, post, fade)?;
+            msg0_void(cmd, "commit");
+            msg0_void(cmd, "waitUntilCompleted");
+            let status = msg0_usize(cmd, "status");
+            let out = if status == 5 {
+                Err(format!("Metal postfx failed on {}: {}", ctx.name, nserror_desc(msg0(cmd, "error"))))
+            } else {
+                let p_rgb = msg0(b_rgb, "contents") as *const u8;
+                Ok(std::slice::from_raw_parts(p_rgb, w * h * 3).to_vec())
+            };
+            for b in [b_hdr, b_alb, b_nrm] {
+                msg0_void(b, "release");
+            }
+            for b in temps {
+                msg0_void(b, "release");
+            }
+            out
+        })();
+        objc_autoreleasePoolPop(pool);
+        res
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_single_gpu_full(
+    ctx: &MetalDeviceCtx,
+    nodes: &[GpuBvhNode],
+    tris: &[GpuTri],
+    mats: &[GpuMat],
+    areas: &[GpuAreaLight],
+    spots: &[GpuSpotLight],
+    points: &[GpuPointLight],
+    params: GpuParams,
+    post: &crate::studio::PostConfig,
+    fade: f32,
+) -> Result<Vec<u8>, String> {
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let res = (|| -> Result<Vec<u8>, String> {
+            let dev = ctx.device;
+            let w = params.width as usize;
+            let h = params.y_count as usize;
+            let out_bytes = w * h * std::mem::size_of::<[f32; 4]>();
+
+            let b_nodes = new_buffer_bytes(dev, nodes)?;
+            let b_tris = new_buffer_bytes(dev, tris)?;
+            let b_mats = new_buffer_bytes(dev, mats)?;
+            let b_areas = new_buffer_bytes(dev, areas)?;
+            let b_spots = new_buffer_bytes(dev, spots)?;
+            let b_points = new_buffer_bytes(dev, points)?;
+            let b_hdr = new_buffer_empty(dev, out_bytes)?;
+            let b_alb = new_buffer_empty(dev, out_bytes)?;
+            let b_nrm = new_buffer_empty(dev, out_bytes)?;
+
+            let cmd = msg0(ctx.queue, "commandBuffer");
+            if cmd.is_null() {
+                return Err("Metal failed to create commandBuffer".into());
+            }
+
+            // Pass 1: All-Core Metal GPU Path Tracing
+            let enc = msg0(cmd, "computeCommandEncoder");
+            msg1_void_id(enc, "setComputePipelineState:", ctx.pso_trace);
+            set_buffer(enc, b_nodes, 0, 0);
+            set_buffer(enc, b_tris, 0, 1);
+            set_buffer(enc, b_mats, 0, 2);
+            set_buffer(enc, b_areas, 0, 3);
+            set_buffer(enc, b_spots, 0, 4);
+            set_buffer(enc, b_points, 0, 5);
+            set_bytes(enc, &params, 6);
+            set_buffer(enc, b_hdr, 0, 7);
+            set_buffer(enc, b_alb, 0, 8);
+            set_buffer(enc, b_nrm, 0, 9);
+            let grid = MTLSize { width: w, height: h, depth: 1 };
+            dispatch_threads(enc, grid, safe_tg(ctx.pso_trace, 8, 8));
+            msg0_void(enc, "endEncoding");
+
+            // Passes 2..N: 4-Pass GPU Denoise + GPU Kawase Starlight + GPU Bloom + GPU AgX -> sRGB8!
+            let (b_out_rgb, temps) = encode_gpu_postfx_pipeline(ctx, cmd, b_hdr, b_alb, b_nrm, w, h, post, fade)?;
+
+            msg0_void(cmd, "commit");
+            msg0_void(cmd, "waitUntilCompleted");
+
+            let status = msg0_usize(cmd, "status");
+            let out = if status == 5 {
+                Err(format!(
+                    "Metal command buffer failed on {}: {}",
+                    ctx.name,
+                    nserror_desc(msg0(cmd, "error"))
+                ))
+            } else {
+                let p_rgb = msg0(b_out_rgb, "contents") as *const u8;
+                Ok(std::slice::from_raw_parts(p_rgb, w * h * 3).to_vec())
+            };
+
+            for b in [b_nodes, b_tris, b_mats, b_areas, b_spots, b_points, b_hdr, b_alb, b_nrm] {
+                if !b.is_null() {
+                    msg0_void(b, "release");
+                }
+            }
+            for b in temps {
+                if !b.is_null() {
+                    msg0_void(b, "release");
+                }
+            }
+            out
+        })();
+        objc_autoreleasePoolPop(pool);
+        res
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_trace_band(
+    ctx: &MetalDeviceCtx,
+    nodes: &[GpuBvhNode],
+    tris: &[GpuTri],
+    mats: &[GpuMat],
+    areas: &[GpuAreaLight],
+    spots: &[GpuSpotLight],
+    points: &[GpuPointLight],
+    params: GpuParams,
+) -> Result<(Vec<[f32; 4]>, Vec<[f32; 4]>, Vec<[f32; 4]>), String> {
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let res = (|| -> Result<(Vec<[f32; 4]>, Vec<[f32; 4]>, Vec<[f32; 4]>), String> {
+            let dev = ctx.device;
+            let px_count = (params.width as usize) * (params.y_count as usize);
+            let out_bytes = px_count * std::mem::size_of::<[f32; 4]>();
+
+            let b_nodes = new_buffer_bytes(dev, nodes)?;
+            let b_tris = new_buffer_bytes(dev, tris)?;
+            let b_mats = new_buffer_bytes(dev, mats)?;
+            let b_areas = new_buffer_bytes(dev, areas)?;
+            let b_spots = new_buffer_bytes(dev, spots)?;
+            let b_points = new_buffer_bytes(dev, points)?;
+            let b_hdr = new_buffer_empty(dev, out_bytes)?;
+            let b_alb = new_buffer_empty(dev, out_bytes)?;
+            let b_nrm = new_buffer_empty(dev, out_bytes)?;
+
+            let cmd = msg0(ctx.queue, "commandBuffer");
+            if cmd.is_null() {
+                return Err("Metal failed to create commandBuffer".into());
+            }
+
+            let enc = msg0(cmd, "computeCommandEncoder");
+            msg1_void_id(enc, "setComputePipelineState:", ctx.pso_trace);
+            set_buffer(enc, b_nodes, 0, 0);
+            set_buffer(enc, b_tris, 0, 1);
+            set_buffer(enc, b_mats, 0, 2);
+            set_buffer(enc, b_areas, 0, 3);
+            set_buffer(enc, b_spots, 0, 4);
+            set_buffer(enc, b_points, 0, 5);
+            set_bytes(enc, &params, 6);
+            set_buffer(enc, b_hdr, 0, 7);
+            set_buffer(enc, b_alb, 0, 8);
+            set_buffer(enc, b_nrm, 0, 9);
+            let grid = MTLSize {
+                width: params.width as usize,
+                height: params.y_count as usize,
+                depth: 1,
+            };
+            dispatch_threads(enc, grid, safe_tg(ctx.pso_trace, 8, 8));
+            msg0_void(enc, "endEncoding");
+
+            msg0_void(cmd, "commit");
+            msg0_void(cmd, "waitUntilCompleted");
+
+            let status = msg0_usize(cmd, "status");
+            let out = if status == 5 {
+                Err(format!("Metal trace band failed on {}: {}", ctx.name, nserror_desc(msg0(cmd, "error"))))
+            } else {
+                let p_hdr = msg0(b_hdr, "contents") as *const [f32; 4];
+                let p_alb = msg0(b_alb, "contents") as *const [f32; 4];
+                let p_nrm = msg0(b_nrm, "contents") as *const [f32; 4];
+                Ok((
+                    std::slice::from_raw_parts(p_hdr, px_count).to_vec(),
+                    std::slice::from_raw_parts(p_alb, px_count).to_vec(),
+                    std::slice::from_raw_parts(p_nrm, px_count).to_vec(),
+                ))
+            };
+
+            for b in [b_nodes, b_tris, b_mats, b_areas, b_spots, b_points, b_hdr, b_alb, b_nrm] {
+                if !b.is_null() {
+                    msg0_void(b, "release");
+                }
+            }
+            out
+        })();
+        objc_autoreleasePoolPop(pool);
+        res
+    }
+}

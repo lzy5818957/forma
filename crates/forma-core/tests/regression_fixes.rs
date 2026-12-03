@@ -80,6 +80,7 @@ fn test_glb_unconditional_welding_per_prim_compaction_and_u16_indices() {
             color: [0.92, 0.28, 0.08, 1.0],
             metallic: 0.2,
             roughness: 0.3,
+            ..Default::default()
         },
         None,
     );
@@ -91,6 +92,7 @@ fn test_glb_unconditional_welding_per_prim_compaction_and_u16_indices() {
             color: [0.58, 0.62, 0.67, 1.0],
             metallic: 0.85,
             roughness: 0.35,
+            ..Default::default()
         },
         None,
     );

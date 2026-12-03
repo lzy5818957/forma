@@ -9,6 +9,7 @@ use crate::mesh::PolyMesh;
 use crate::ops;
 use crate::primitives;
 use crate::selector::{EdgeSelector, FaceSelector};
+use crate::studio::{ComputeDevice, RenderMode, StudioConfig};
 use crate::units::Unit;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -39,6 +40,7 @@ struct SceneSnapshot {
     last_modified: Option<String>,
     op_counter: u32,
     unit: Unit,
+    studio: StudioConfig,
 }
 
 /// Full transactional savepoint for `eval_script`, isolated from `undo_stack` and `snapshots`
@@ -77,6 +79,7 @@ pub struct Scene {
     pub assets: BTreeMap<String, Vec<u8>>,
     pub query_notes: Vec<String>,
     pub eval_warnings: Vec<String>,
+    pub studio: StudioConfig,
 }
 
 impl Default for Scene {
@@ -102,6 +105,7 @@ impl Scene {
             assets: BTreeMap::new(),
             query_notes: Vec::new(),
             eval_warnings: Vec::new(),
+            studio: StudioConfig::default(),
         }
     }
 
@@ -220,6 +224,101 @@ impl Scene {
         crate::render::render_quad_png_bytes(&mesh, size).map_err(SceneError::OpFailed)
     }
 
+    /// Collect named references to all scene parts (or a single named part if specified).
+    pub fn collect_render_parts<'a>(&'a self, part_opt: Option<&'a str>) -> Result<Vec<(&'a str, &'a PolyMesh)>, SceneError> {
+        if let Some(name) = part_opt {
+            let m = self.get_part(name)?;
+            Ok(vec![(name, m.as_ref())])
+        } else {
+            if self.parts.is_empty() {
+                return Err(SceneError::EmptyScene);
+            }
+            Ok(self.parts.iter().map(|(k, v)| (k.as_str(), v.as_ref())).collect())
+        }
+    }
+
+    /// Physically-based path-traced render (Pbr / Clay / Wireframe) to sRGB8 pixel buffer (auto all-GPU).
+    pub fn render_pbr_rgb(
+        &self,
+        part_opt: Option<&str>,
+        width: usize,
+        height: usize,
+        samples: usize,
+        mode: RenderMode,
+    ) -> Result<Vec<u8>, SceneError> {
+        self.render_pbr_rgb_with_device(part_opt, width, height, samples, mode, ComputeDevice::Auto)
+    }
+
+    /// Physically-based path-traced render (Pbr / Clay / Wireframe) to sRGB8 pixel buffer on `device`.
+    pub fn render_pbr_rgb_with_device(
+        &self,
+        part_opt: Option<&str>,
+        width: usize,
+        height: usize,
+        samples: usize,
+        mode: RenderMode,
+        device: ComputeDevice,
+    ) -> Result<Vec<u8>, SceneError> {
+        let parts = self.collect_render_parts(part_opt)?;
+        crate::pathtrace::render_studio_rgb_with_device(&parts, &self.studio, width, height, samples, mode, device)
+            .map_err(SceneError::OpFailed)
+    }
+
+    /// Physically-based path-traced render (Pbr / Clay / Wireframe) directly to PNG bytes (auto all-GPU).
+    pub fn render_pbr_png_bytes(
+        &self,
+        part_opt: Option<&str>,
+        width: usize,
+        height: usize,
+        samples: usize,
+        mode: RenderMode,
+    ) -> Result<Vec<u8>, SceneError> {
+        self.render_pbr_png_bytes_with_device(part_opt, width, height, samples, mode, ComputeDevice::Auto)
+    }
+
+    /// Physically-based path-traced render (Pbr / Clay / Wireframe) directly to PNG bytes on `device`.
+    pub fn render_pbr_png_bytes_with_device(
+        &self,
+        part_opt: Option<&str>,
+        width: usize,
+        height: usize,
+        samples: usize,
+        mode: RenderMode,
+        device: ComputeDevice,
+    ) -> Result<Vec<u8>, SceneError> {
+        let parts = self.collect_render_parts(part_opt)?;
+        crate::pathtrace::render_studio_png_bytes_with_device(&parts, &self.studio, width, height, samples, mode, device)
+            .map_err(SceneError::OpFailed)
+    }
+
+    /// Physically-based path-traced render (Pbr / Clay / Wireframe) written to a PNG file (auto all-GPU).
+    pub fn render_pbr_png(
+        &self,
+        path: &Path,
+        part_opt: Option<&str>,
+        width: usize,
+        height: usize,
+        samples: usize,
+        mode: RenderMode,
+    ) -> Result<(), SceneError> {
+        self.render_pbr_png_with_device(path, part_opt, width, height, samples, mode, ComputeDevice::Auto)
+    }
+
+    /// Physically-based path-traced render (Pbr / Clay / Wireframe) written to a PNG file on `device`.
+    pub fn render_pbr_png_with_device(
+        &self,
+        path: &Path,
+        part_opt: Option<&str>,
+        width: usize,
+        height: usize,
+        samples: usize,
+        mode: RenderMode,
+        device: ComputeDevice,
+    ) -> Result<(), SceneError> {
+        let png = self.render_pbr_png_bytes_with_device(part_opt, width, height, samples, mode, device)?;
+        std::fs::write(path, png).map_err(|e| SceneError::OpFailed(format!("write {}: {e}", path.display())))
+    }
+
     pub fn export_blueprint_svg(&self, path: &Path, part_opt: Option<&str>) -> Result<(), SceneError> {
         let mesh = self.merged_mesh(part_opt)?;
         let title = part_opt.or_else(|| self.last_part_name()).unwrap_or("forma_part");
@@ -308,6 +407,7 @@ impl Scene {
             last_modified: self.last_modified.clone(),
             op_counter: self.op_counter,
             unit: self.unit,
+            studio: self.studio.clone(),
         }
     }
 
@@ -336,6 +436,7 @@ impl Scene {
         self.last_modified = tx.pre_snapshot.last_modified;
         self.op_counter = tx.pre_snapshot.op_counter;
         self.unit = tx.pre_snapshot.unit;
+        self.studio = tx.pre_snapshot.studio;
         self.snapshots = tx.snapshots;
         self.undo_stack = tx.undo_stack;
         self.query_notes.clear();
@@ -372,6 +473,7 @@ impl Scene {
         self.last_modified = snap.last_modified;
         self.op_counter = snap.op_counter;
         self.unit = snap.unit;
+        self.studio = snap.studio;
         self.query_notes.clear();
         self.eval_warnings.clear();
         Ok(())
@@ -384,6 +486,7 @@ impl Scene {
         self.last_modified = snap.last_modified;
         self.op_counter = snap.op_counter;
         self.unit = snap.unit;
+        self.studio = snap.studio;
         self.query_notes.clear();
         self.eval_warnings.clear();
         Ok(())

@@ -138,6 +138,7 @@ fn flip_winding_extrude_invariants_and_glb_json_escaping() {
             color: [0.8, 0.2, 0.2, 1.0],
             metallic: 0.1,
             roughness: 0.5,
+            ..Default::default()
         },
         None,
     );
@@ -257,6 +258,7 @@ fn inset_and_bevel_preserve_materials_and_weld_syncs_uvs() {
             color: [0.8, 0.45, 0.25, 1.0],
             metallic: 0.9,
             roughness: 0.3,
+            ..Default::default()
         },
         None,
     );

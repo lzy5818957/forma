@@ -339,7 +339,20 @@ fn warn_if_clamped(scene: &mut Scene, op: &str, param: &str, requested: usize, l
 fn max_call_positional(name: &str) -> Option<usize> {
     Some(match name {
         "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "abs" | "deg" | "rad" => 1,
-        "atan2" => 2,
+        "atan2" | "min" | "max" | "pow" | "step" => 2,
+        "clamp" | "lerp" | "mix" | "smoothstep" | "select" => 3,
+        "camera" => 2,
+        "world" => 2,
+        "light_area" => 4,
+        "light_spot" => 3,
+        "light_point" => 2,
+        "post" => 0,
+        "title" => 2,
+        "audio_pad" => 2,
+        "audio_impact" => 2,
+        "audio_chime" => 2,
+        "audio_riser" => 2,
+        "audio_click" => 2,
         "bezier" => 2,
         "nurbs" | "bspline" => 3,
         "clearance" | "section" => 2,
@@ -404,6 +417,9 @@ const CALL_NAMES: &[&str] = &[
     "pipe", "hollow_cyl", "loft", "thread", "helix", "sweep", "text3d", "text", "gear", "load", "import", "bezier", "nurbs",
     "bspline", "clearance", "section", "checkpoint", "rollback", "undo", "units", "unit", "del", "remove", "sqrt", "sin",
     "cos", "tan", "asin", "acos", "atan", "atan2", "abs", "deg", "rad",
+    "min", "max", "clamp", "lerp", "mix", "smoothstep", "pow", "step", "select",
+    "camera", "world", "light_area", "light_spot", "light_point", "post", "title",
+    "audio_pad", "audio_impact", "audio_chime", "audio_riser", "audio_click",
 ];
 
 const PIPE_OP_NAMES: &[&str] = &[
@@ -437,6 +453,24 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
         "sqrt" | "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "abs" | "deg" | "rad" => &["x"],
         "atan2" => &["y", "x"],
+        "min" | "max" | "pow" => &["a", "b"],
+        "step" => &["edge", "x"],
+        "clamp" => &["x", "lo", "hi"],
+        "lerp" | "mix" => &["a", "b", "t"],
+        "smoothstep" => &["e0", "e1", "x"],
+        "select" => &["cond", "a", "b"],
+        "camera" => &["pos", "at", "target", "look", "up", "lens", "fstop", "focus_dist", "blades"],
+        "world" => &["color", "strength"],
+        "light_area" => &["pos", "at", "target", "width", "w", "height", "h", "size", "color", "strength", "energy", "gradient", "visible"],
+        "light_spot" => &["pos", "at", "target", "color", "energy", "strength", "angle", "blend", "radius"],
+        "light_point" => &["pos", "at", "color", "energy", "strength", "radius"],
+        "post" => &["exposure", "contrast", "streaks", "streaks_threshold", "streaks_count", "streaks_angle", "bloom", "bloom_threshold", "bloom_radius", "denoise", "vignette", "fade"],
+        "title" => &["text", "title", "subtitle", "sub", "eyebrow", "caption", "footer", "x", "y", "alpha", "color", "divider"],
+        "audio_pad" => &["root", "freq", "gain"],
+        "audio_impact" => &["at", "time", "f_start", "f_end", "dur", "gain"],
+        "audio_chime" => &["at", "time", "freq", "dur", "gain", "pan"],
+        "audio_riser" => &["at", "hit", "time", "dur", "gain"],
+        "audio_click" => &["at", "time", "gain"],
         "bezier" => &["points", "pts", "segs", "segments"],
         "nurbs" | "bspline" => &["points", "pts", "degree", "deg", "segs", "segments", "weights"],
         "clearance" => &["a", "b"],
@@ -472,10 +506,14 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "extrude" => &["faces", "dist", "d"],
         "inset" => &["faces", "amt", "amount", "depth"],
         "subsurf" | "subdiv" => &["levels", "level", "n", "crease"],
-        "move" | "translate" | "rot" | "rotate" | "scale" | "align_z0" | "color" | "flat" => &[],
+        "move" | "translate" | "scale" | "align_z0" | "color" | "flat" => &[],
+        "rot" | "rotate" => &["pivot", "center"],
         "align" => &["axis", "mode", "val", "to"],
         "on" | "place_on" => &["base", "gap"],
-        "mat" | "material" => &["name", "color", "metallic", "m", "roughness", "r", "faces", "tag"],
+        "mat" | "material" => &[
+            "name", "color", "metallic", "m", "roughness", "r", "faces", "tag",
+            "coat", "coat_roughness", "ior", "transmission", "emission", "emission_strength", "micro_roughness",
+        ],
         "mirror" => &["axis", "union"],
         "pattern_linear" | "array" => &["count", "n", "step", "union"],
         "pattern_radial" | "radial" => &["count", "n", "r", "radius", "axis", "union"],
@@ -1190,6 +1228,232 @@ impl<'a> Parser<'a> {
             "abs" => return Ok(Val::Num(get_num(0, "x", None)?.abs())),
             "deg" => return Ok(Val::Num(get_num(0, "x", None)?.to_degrees())),
             "rad" => return Ok(Val::Num(get_num(0, "x", None)?.to_radians())),
+            "min" => return Ok(Val::Num(get_num(0, "a", None)?.min(get_num(1, "b", None)?))),
+            "max" => return Ok(Val::Num(get_num(0, "a", None)?.max(get_num(1, "b", None)?))),
+            "pow" => return Ok(Val::Num(check_finite(get_num(0, "a", None)?.powf(get_num(1, "b", None)?), "pow")?)),
+            "step" => {
+                let edge = get_num(0, "edge", None)?;
+                let x = get_num(1, "x", None)?;
+                return Ok(Val::Num(if x >= edge { 1.0 } else { 0.0 }));
+            }
+            "clamp" => {
+                let x = get_num(0, "x", None)?;
+                let lo = get_num(1, "lo", Some(0.0))?;
+                let hi = get_num(2, "hi", Some(1.0))?;
+                return Ok(Val::Num(x.clamp(lo.min(hi), lo.max(hi))));
+            }
+            "lerp" | "mix" => {
+                let a = get_num(0, "a", None)?;
+                let b = get_num(1, "b", None)?;
+                let t = get_num(2, "t", None)?;
+                return Ok(Val::Num(a + (b - a) * t));
+            }
+            "smoothstep" => {
+                let e0 = get_num(0, "e0", None)?;
+                let e1 = get_num(1, "e1", None)?;
+                let x = get_num(2, "x", None)?;
+                let span = e1 - e0;
+                let t = if span.abs() < 1e-12 {
+                    if x >= e1 { 1.0 } else { 0.0 }
+                } else {
+                    ((x - e0) / span).clamp(0.0, 1.0)
+                };
+                return Ok(Val::Num(t * t * (3.0 - 2.0 * t)));
+            }
+            "select" => {
+                let cond = get_num(0, "cond", None)?;
+                let a = get_num(1, "a", None)?;
+                let b = get_num(2, "b", None)?;
+                return Ok(Val::Num(if cond > 0.0 { a } else { b }));
+            }
+            "camera" => {
+                let pos_v = kw.get("pos").or_else(|| kw.get("at")).or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing pos=(x,y,z)"))?.as_vec3(&ctx)?;
+                let tgt_v = kw.get("target").or_else(|| kw.get("look")).or_else(|| pos.get(1))
+                    .map(|v| v.as_vec3(&ctx)).transpose()?.unwrap_or(Vec3::ZERO);
+                let up_v = kw.get("up").map(|v| v.as_vec3(&ctx)).transpose()?.unwrap_or(Vec3::Z);
+                let lens = kw.get("lens").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(65.0);
+                let fstop = kw.get("fstop").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(5.6);
+                let focus_dist = kw.get("focus_dist").map(|v| v.as_num(&ctx)).transpose()?;
+                let blades = kw.get("blades").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(9.0).clamp(0.0, 16.0) as u32;
+                self.scene.studio.camera = Some(forma_core::StudioCamera {
+                    pos: pos_v,
+                    target: tgt_v,
+                    up: up_v,
+                    lens_mm: lens,
+                    fstop,
+                    focus_dist,
+                    blades,
+                });
+                return Ok(Val::Bool(true));
+            }
+            "world" => {
+                let col_v = kw.get("color").or_else(|| pos.first())
+                    .map(|v| v.as_vec3(&ctx)).transpose()?.unwrap_or(Vec3::new(0.002, 0.0025, 0.0038));
+                let str_v = kw.get("strength").or_else(|| pos.get(1))
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0) as f32;
+                self.scene.studio.world_color = [col_v.x as f32, col_v.y as f32, col_v.z as f32];
+                self.scene.studio.world_strength = str_v.max(0.0);
+                return Ok(Val::Bool(true));
+            }
+            "light_area" => {
+                let pos_v = kw.get("pos").or_else(|| kw.get("at")).or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing pos=(x,y,z)"))?.as_vec3(&ctx)?;
+                let tgt_v = kw.get("target").or_else(|| pos.get(1))
+                    .map(|v| v.as_vec3(&ctx)).transpose()?.unwrap_or(Vec3::ZERO);
+                let size_def = kw.get("size").map(|v| v.as_num(&ctx)).transpose()?;
+                let width = kw.get("width").or_else(|| kw.get("w")).or_else(|| pos.get(2))
+                    .map(|v| v.as_num(&ctx)).transpose()?.or(size_def).unwrap_or(1.2);
+                let height = kw.get("height").or_else(|| kw.get("h")).or_else(|| pos.get(3))
+                    .map(|v| v.as_num(&ctx)).transpose()?.or(size_def).unwrap_or(0.4);
+                let col_v = kw.get("color").map(|v| v.as_vec3(&ctx)).transpose()?.unwrap_or(Vec3::new(0.95, 0.98, 1.0));
+                let strength = kw.get("strength").or_else(|| kw.get("energy"))
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(12.0) as f32;
+                let gradient = kw.get("gradient").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
+                let visible = kw.get("visible").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
+                self.scene.studio.lights.push(forma_core::StudioLight::Area {
+                    pos: pos_v,
+                    target: tgt_v,
+                    width,
+                    height,
+                    color: [col_v.x as f32, col_v.y as f32, col_v.z as f32],
+                    strength: strength.max(0.0),
+                    gradient,
+                    camera_visible: visible,
+                });
+                return Ok(Val::Bool(true));
+            }
+            "light_spot" => {
+                let pos_v = kw.get("pos").or_else(|| kw.get("at")).or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing pos=(x,y,z)"))?.as_vec3(&ctx)?;
+                let tgt_v = kw.get("target").or_else(|| pos.get(1))
+                    .map(|v| v.as_vec3(&ctx)).transpose()?.unwrap_or(Vec3::ZERO);
+                let energy = kw.get("energy").or_else(|| kw.get("strength")).or_else(|| pos.get(2))
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(20.0) as f32;
+                let col_v = kw.get("color").map(|v| v.as_vec3(&ctx)).transpose()?.unwrap_or(Vec3::new(0.95, 0.98, 1.0));
+                let angle = kw.get("angle").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(36.0);
+                let blend = kw.get("blend").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.85);
+                let radius = kw.get("radius").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.08);
+                self.scene.studio.lights.push(forma_core::StudioLight::Spot {
+                    pos: pos_v,
+                    target: tgt_v,
+                    color: [col_v.x as f32, col_v.y as f32, col_v.z as f32],
+                    energy: energy.max(0.0),
+                    angle_deg: angle,
+                    blend,
+                    radius,
+                });
+                return Ok(Val::Bool(true));
+            }
+            "light_point" => {
+                let pos_v = kw.get("pos").or_else(|| kw.get("at")).or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing pos=(x,y,z)"))?.as_vec3(&ctx)?;
+                let energy = kw.get("energy").or_else(|| kw.get("strength")).or_else(|| pos.get(1))
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(10.0) as f32;
+                let col_v = kw.get("color").map(|v| v.as_vec3(&ctx)).transpose()?.unwrap_or(Vec3::new(1.0, 1.0, 1.0));
+                let radius = kw.get("radius").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.05);
+                self.scene.studio.lights.push(forma_core::StudioLight::Point {
+                    pos: pos_v,
+                    color: [col_v.x as f32, col_v.y as f32, col_v.z as f32],
+                    energy: energy.max(0.0),
+                    radius,
+                });
+                return Ok(Val::Bool(true));
+            }
+            "post" => {
+                let p = &mut self.scene.studio.post;
+                if let Some(v) = kw.get("exposure") { p.exposure = v.as_num(&ctx)? as f32; }
+                if let Some(v) = kw.get("contrast") { p.contrast = v.as_num(&ctx)? as f32; }
+                if let Some(v) = kw.get("streaks") { p.streaks_strength = v.as_num(&ctx)? as f32; }
+                if let Some(v) = kw.get("streaks_threshold") { p.streaks_threshold = v.as_num(&ctx)? as f32; }
+                if let Some(v) = kw.get("streaks_count") { p.streaks_count = v.as_num(&ctx)?.clamp(0.0, 8.0) as u32; }
+                if let Some(v) = kw.get("streaks_angle") { p.streaks_angle_deg = v.as_num(&ctx)? as f32; }
+                if let Some(v) = kw.get("bloom") { p.bloom_strength = v.as_num(&ctx)? as f32; }
+                if let Some(v) = kw.get("bloom_threshold") { p.bloom_threshold = v.as_num(&ctx)? as f32; }
+                if let Some(v) = kw.get("bloom_radius") { p.bloom_radius = v.as_num(&ctx)? as f32; }
+                if let Some(v) = kw.get("denoise") { p.denoise = v.as_bool(&ctx)?; }
+                if let Some(v) = kw.get("vignette") { p.vignette = v.as_num(&ctx)? as f32; }
+                if let Some(v) = kw.get("fade") { self.scene.studio.fade = v.as_num(&ctx)?.clamp(0.0, 1.0) as f32; }
+                return Ok(Val::Bool(true));
+            }
+            "title" => {
+                let title_s = kw.get("text").or_else(|| kw.get("title")).or_else(|| pos.first())
+                    .map(|v| v.as_str(&ctx)).transpose()?.unwrap_or("").to_string();
+                let sub_s = kw.get("subtitle").or_else(|| kw.get("sub")).or_else(|| pos.get(1))
+                    .map(|v| v.as_str(&ctx)).transpose()?.unwrap_or("").to_string();
+                let eyebrow = kw.get("eyebrow").map(|v| v.as_str(&ctx)).transpose()?.unwrap_or("").to_string();
+                let caption = kw.get("caption").map(|v| v.as_str(&ctx)).transpose()?.unwrap_or("").to_string();
+                let footer = kw.get("footer").map(|v| v.as_str(&ctx)).transpose()?.unwrap_or("").to_string();
+                let x = kw.get("x").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.68) as f32;
+                let y = kw.get("y").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.50) as f32;
+                let alpha = kw.get("alpha").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0) as f32;
+                let col_v = kw.get("color").map(|v| v.as_vec3(&ctx)).transpose()?.unwrap_or(Vec3::new(0.94, 0.96, 0.99));
+                let divider = kw.get("divider").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
+                self.scene.studio.overlays.push(forma_core::TitleOverlay {
+                    eyebrow,
+                    title: title_s,
+                    subtitle: sub_s,
+                    caption,
+                    footer,
+                    x,
+                    y,
+                    alpha: alpha.clamp(0.0, 1.0),
+                    color: [col_v.x as f32, col_v.y as f32, col_v.z as f32],
+                    divider,
+                });
+                return Ok(Val::Bool(true));
+            }
+            "audio_pad" => {
+                let root = kw.get("root").or_else(|| kw.get("freq")).or_else(|| pos.first())
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(73.42);
+                let gain = kw.get("gain").or_else(|| pos.get(1))
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0) as f32;
+                self.scene.studio.audio_cues.push(forma_core::AudioCue::Pad { root_hz: root, gain });
+                return Ok(Val::Bool(true));
+            }
+            "audio_impact" => {
+                let at = kw.get("at").or_else(|| kw.get("time")).or_else(|| pos.first())
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let gain = kw.get("gain").or_else(|| pos.get(1))
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.34) as f32;
+                let f_start = kw.get("f_start").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(92.0);
+                let f_end = kw.get("f_end").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(36.7);
+                let dur = kw.get("dur").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(2.2);
+                self.scene.studio.audio_cues.push(forma_core::AudioCue::Impact {
+                    time_s: at, f_start, f_end, dur_s: dur, gain,
+                });
+                return Ok(Val::Bool(true));
+            }
+            "audio_chime" => {
+                let at = kw.get("at").or_else(|| kw.get("time")).or_else(|| pos.first())
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let freq = kw.get("freq").or_else(|| pos.get(1))
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1174.66);
+                let dur = kw.get("dur").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(3.0);
+                let gain = kw.get("gain").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.11) as f32;
+                let pan = kw.get("pan").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0) as f32;
+                self.scene.studio.audio_cues.push(forma_core::AudioCue::Chime {
+                    time_s: at, freq_hz: freq, dur_s: dur, gain, pan,
+                });
+                return Ok(Val::Bool(true));
+            }
+            "audio_riser" => {
+                let hit = kw.get("at").or_else(|| kw.get("hit")).or_else(|| kw.get("time")).or_else(|| pos.first())
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.5);
+                let dur = kw.get("dur").or_else(|| pos.get(1))
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.1);
+                let gain = kw.get("gain").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.13) as f32;
+                self.scene.studio.audio_cues.push(forma_core::AudioCue::Riser { hit_s: hit, dur_s: dur, gain });
+                return Ok(Val::Bool(true));
+            }
+            "audio_click" => {
+                let at = kw.get("at").or_else(|| kw.get("time")).or_else(|| pos.first())
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let gain = kw.get("gain").or_else(|| pos.get(1))
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.24) as f32;
+                self.scene.studio.audio_cues.push(forma_core::AudioCue::Click { time_s: at, gain });
+                return Ok(Val::Bool(true));
+            }
             "bezier" => {
                 let ctrl = kw.get("points").or_else(|| kw.get("pts")).or_else(|| pos.first())
                     .ok_or(format!("{ctx}: missing control points"))?.as_vec3_list(&ctx)?;
@@ -1744,7 +2008,14 @@ impl<'a> Parser<'a> {
                 let rx = pos.first().map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
                 let ry = pos.get(1).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
                 let rz = pos.get(2).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
-                mesh.rotate_deg(rx, ry, rz);
+                if let Some(pv) = kw.get("pivot").or_else(|| kw.get("center")) {
+                    let p = pv.as_vec3(&ctx)?;
+                    mesh.translate(Vec3::new(-p.x, -p.y, -p.z));
+                    mesh.rotate_deg(rx, ry, rz);
+                    mesh.translate(p);
+                } else {
+                    mesh.rotate_deg(rx, ry, rz);
+                }
                 Ok(mesh)
             }
             "scale" => {
@@ -1790,11 +2061,25 @@ impl<'a> Parser<'a> {
                 let metallic = kw.get("metallic").or_else(|| kw.get("m")).or_else(|| pos.get(2)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.1) as f32;
                 let roughness = kw.get("roughness").or_else(|| kw.get("r")).or_else(|| pos.get(3)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.5) as f32;
                 let tag_filter = kw.get("faces").or_else(|| kw.get("tag")).map(|v| v.as_str(&ctx)).transpose()?;
+                let coat = kw.get("coat").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0) as f32;
+                let coat_roughness = kw.get("coat_roughness").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.02) as f32;
+                let ior = kw.get("ior").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.5) as f32;
+                let transmission = kw.get("transmission").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0) as f32;
+                let em_v = kw.get("emission").map(|v| v.as_vec3(&ctx)).transpose()?.unwrap_or(Vec3::ZERO);
+                let emission_strength = kw.get("emission_strength").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(if em_v.len_sq() > 1e-8 { 1.0 } else { 0.0 }) as f32;
+                let micro_roughness = kw.get("micro_roughness").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0) as f32;
                 let mat = forma_core::Material {
                     name: mname,
                     color: [col_v.x as f32, col_v.y as f32, col_v.z as f32, 1.0],
                     metallic: metallic.clamp(0.0, 1.0),
                     roughness: roughness.clamp(0.0, 1.0),
+                    emission: [em_v.x as f32, em_v.y as f32, em_v.z as f32],
+                    emission_strength: emission_strength.max(0.0),
+                    coat: coat.clamp(0.0, 1.0),
+                    coat_roughness: coat_roughness.clamp(0.005, 1.0),
+                    ior: ior.clamp(1.01, 3.0),
+                    transmission: transmission.clamp(0.0, 1.0),
+                    micro_roughness: micro_roughness.clamp(0.0, 0.5),
                 };
                 mesh.assign_material(mat, tag_filter);
                 Ok(mesh)
@@ -1814,6 +2099,7 @@ impl<'a> Parser<'a> {
                     color: [col_v.x as f32, col_v.y as f32, col_v.z as f32, 1.0],
                     metallic: 0.1,
                     roughness: 0.5,
+                    ..Default::default()
                 };
                 mesh.assign_material(mat, None);
                 Ok(mesh)

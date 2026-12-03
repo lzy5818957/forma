@@ -1,27 +1,34 @@
-//! forma: Unix-composable headless 3D modeling CLI for AI agents.
+//! forma: Unix-composable headless 3D modeling, physically-based path tracing & cinema CLI for AI agents.
 //!
 //! Usage:
 //!   forma eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--json] [--scene] [--out FILE] [--render PNG] [--draw SVG] [file|-]
-//!   forma render [--scene] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]
+//!   forma render [--scene] [--mode preview|pbr|clay|wireframe] [--size 512] [--width W --height H] [--samples 32] [--frame F --total-frames N --fps 30] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]
+//!   forma film [--width 1280] [--height 720] [--fps 30] [--frames 1..180] [--samples 24] [--mode pbr|clay|wireframe] [--breakdown] [--audio score.wav] --out commercial.mp4 [file|-]
 //!   forma draw [--scene] --out blueprint.svg [file|-]
 //!   forma spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]
 //!   forma version | --version | -V
 
-use forma_core::{Scene, Unit};
+use forma_core::audio::{synthesize_audio, write_wav};
+use forma_core::pathtrace::active_compute_backend;
+use forma_core::postfx::{compose_laser_wipe, draw_hud_badge};
+use forma_core::video::{encode_jpeg_rgb, write_video};
+use forma_core::{ComputeDevice, RenderMode, Scene, Unit};
 use forma_lang::{eval_script, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process;
+use std::time::Instant;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn print_help() {
     println!(
-        "forma {VERSION} — pure-Rust headless 3D polyhedral modeling engine for AI agents\n\
+        "forma {VERSION} — pure-Rust headless 3D CAD, PBR path tracer & cinema engine for AI agents\n\
          \n\
          USAGE:\n\
-           forma eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--json] [--scene] [--out path.(glb|obj|stl|3mf|step|blend)] [--render preview.png] [--size 512] [--view quad|front|back|right|left|top|iso] [--draw blueprint.svg] [file|-]\n\
-           forma render [--scene] [--size 512] [--view quad|front|back|right|left|top|iso] --out preview.png [file|-]\n\
+           forma eval [--dialect pipe|compact] [--unit m|cm|mm|um|in|ft] [--strict|--no-strict] [--json] [--scene] [--out path.(glb|obj|stl|3mf|step|blend)] [--render preview.png] [--mode preview|pbr|clay|wireframe] [--device auto|gpu|cpu] [--width W --height H --samples N] [--size 512] [--view quad|front|back|right|left|top|iso] [--draw blueprint.svg] [file|-]\n\
+           forma render [--scene] [--mode preview|pbr|clay|wireframe] [--device auto|gpu|cpu] [--width W --height H] [--samples 32] [--frame F] [--total-frames N] [--fps 30] [--no-denoise] [--size 512] [--view quad|...] --out out.png [file|-]\n\
+           forma film [--device auto|gpu|cpu] [--width 1280] [--height 720] [--fps 30] [--frames 1..180] [--samples 24] [--mode pbr|clay|wireframe] [--breakdown] [--quality 93] [--no-denoise] [--audio out.wav] --out commercial.(mp4|mov) [file|-]\n\
            forma draw [--scene] --out blueprint.svg [file|-]\n\
            forma spec [--dialect pipe|compact] [--topic TOPIC] [--gbnf]\n\
            forma version | --version | -V\n\
@@ -33,9 +40,62 @@ fn print_help() {
            2  Invalid CLI usage or flag\n\
            3  Strict manifold/invariant check failed\n\
          \n\
-         Reads modeling commands from file or stdin, runs automatic topological invariant checks,\n\
-         emits compact spatial/topological diagnostics to stdout, and exports deterministically."
+         Zero external runtime dependencies: native All-GPU Apple Metal Compute SAH-BVH GGX path tracer\n\
+         & GPU A-Trous denoiser (with multi-threaded CPU fallback), AgX, starlight glare, audio & MOV/MP4."
     );
+}
+
+fn parse_frame_range(s: &str) -> Result<(usize, usize), String> {
+    if let Some((a, b)) = s.split_once("..=").or_else(|| s.split_once("..")).or_else(|| s.split_once('-')) {
+        let start: usize = a.trim().parse().map_err(|_| format!("invalid frame start '{a}'"))?;
+        let end: usize = b.trim().parse().map_err(|_| format!("invalid frame end '{b}'"))?;
+        if start == 0 || end < start {
+            return Err(format!("invalid frame range '{s}' (must be 1-based with start <= end)"));
+        }
+        Ok((start, end))
+    } else {
+        let count: usize = s.trim().parse().map_err(|_| format!("invalid frame count '{s}'"))?;
+        if count == 0 {
+            return Err("frame count must be >= 1".into());
+        }
+        Ok((1, count))
+    }
+}
+
+fn inject_time_vars(scene: &mut Scene, frame: usize, total_frames: usize, fps: u32) {
+    let f = frame as f64;
+    let total = total_frames.max(1) as f64;
+    let fps_f = fps.max(1) as f64;
+    let t = if total_frames <= 1 {
+        0.0
+    } else {
+        (f - 1.0) / (total - 1.0)
+    };
+    scene.set_scalar("frame", f);
+    scene.set_scalar("total_frames", total);
+    scene.set_scalar("fps", fps_f);
+    scene.set_scalar("time", (f - 1.0) / fps_f);
+    scene.set_scalar("t", t);
+}
+
+fn read_script_source(in_file: Option<&str>) -> String {
+    match in_file {
+        None | Some("-") => {
+            let mut buf = String::new();
+            if let Err(e) = io::stdin().read_to_string(&mut buf) {
+                eprintln!("ERR: stdin read failed: {e}");
+                process::exit(1);
+            }
+            buf
+        }
+        Some(path) => match std::fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("ERR: cannot read '{path}': {e}");
+                process::exit(1);
+            }
+        },
+    }
 }
 
 fn main() {
@@ -70,7 +130,7 @@ fn main() {
                     }
                     "--topic" | "-t" => {
                         if i + 1 >= args.len() {
-                            eprintln!("ERR: --topic requires value (deform|curves|uv|remesh|scene)");
+                            eprintln!("ERR: --topic requires value (deform|curves|uv|remesh|scene|cinema)");
                             process::exit(2);
                         }
                         topic = Some(args[i + 1].clone());
@@ -115,25 +175,41 @@ fn main() {
             }
             return;
         }
-        "eval" | "render" | "draw" => {}
+        "eval" | "render" | "draw" | "film" => {}
         other => {
             eprintln!("ERR: unknown subcommand '{other}'. Run `forma --help`.");
             process::exit(2);
         }
     }
 
-    let is_render_cmd = args[0] == "render";
-    let is_draw_cmd = args[0] == "draw";
+    let cmd = args[0].as_str();
+    let is_render_cmd = cmd == "render";
+    let is_draw_cmd = cmd == "draw";
+    let is_film_cmd = cmd == "film";
+
     let mut dialect = Dialect::Pipe;
     let mut unit: Option<Unit> = None;
     let mut strict = true;
     let mut as_json = false;
-    let mut export_scene = false;
+    let mut export_scene = is_film_cmd;
     let mut out_path: Option<PathBuf> = None;
     let mut render_path: Option<PathBuf> = None;
     let mut draw_path: Option<PathBuf> = None;
+    let mut audio_path: Option<PathBuf> = None;
     let mut render_size: usize = 512;
+    let mut width: Option<usize> = None;
+    let mut height: Option<usize> = None;
+    let mut samples: usize = if is_film_cmd { 24 } else { 32 };
+    let mut render_mode_str: String = if is_film_cmd { "pbr".into() } else { "preview".into() };
     let mut render_view: String = "quad".into();
+    let mut frame_range: (usize, usize) = (1, 180);
+    let mut single_frame: usize = 1;
+    let mut total_frames_opt: Option<usize> = None;
+    let mut fps: u32 = 30;
+    let mut breakdown = false;
+    let mut jpeg_quality: u8 = 93;
+    let mut force_no_denoise = false;
+    let mut compute_device = ComputeDevice::Auto;
     let mut in_file: Option<String> = None;
 
     let mut i = 1;
@@ -191,16 +267,139 @@ fn main() {
                 draw_path = Some(PathBuf::from(&args[i + 1]));
                 i += 2;
             }
+            "--audio" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --audio requires WAV path");
+                    process::exit(2);
+                }
+                audio_path = Some(PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--mode" | "-m" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --mode requires value (preview|pbr|clay|wireframe)");
+                    process::exit(2);
+                }
+                render_mode_str = args[i + 1].to_lowercase();
+                i += 2;
+            }
+            "--device" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --device requires value (auto|gpu|cpu)");
+                    process::exit(2);
+                }
+                compute_device = ComputeDevice::parse(&args[i + 1]).unwrap_or_else(|e| {
+                    eprintln!("ERR: {e}");
+                    process::exit(2);
+                });
+                i += 2;
+            }
             "--size" => {
                 if i + 1 >= args.len() {
                     eprintln!("ERR: --size requires pixel integer");
                     process::exit(2);
                 }
                 render_size = args[i + 1].parse().unwrap_or_else(|_| {
-                    eprintln!("ERR: invalid --size '{}': expected positive integer", args[i + 1]);
+                    eprintln!("ERR: invalid --size '{}'", args[i + 1]);
                     process::exit(2);
                 });
                 i += 2;
+            }
+            "--width" | "-W" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --width requires integer");
+                    process::exit(2);
+                }
+                width = Some(args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("ERR: invalid --width '{}'", args[i + 1]);
+                    process::exit(2);
+                }));
+                i += 2;
+            }
+            "--height" | "-H" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --height requires integer");
+                    process::exit(2);
+                }
+                height = Some(args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("ERR: invalid --height '{}'", args[i + 1]);
+                    process::exit(2);
+                }));
+                i += 2;
+            }
+            "--samples" | "-s" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --samples requires integer");
+                    process::exit(2);
+                }
+                samples = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("ERR: invalid --samples '{}'", args[i + 1]);
+                    process::exit(2);
+                });
+                i += 2;
+            }
+            "--frames" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --frames requires start..end or count");
+                    process::exit(2);
+                }
+                frame_range = parse_frame_range(&args[i + 1]).unwrap_or_else(|e| {
+                    eprintln!("ERR: {e}");
+                    process::exit(2);
+                });
+                i += 2;
+            }
+            "--frame" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --frame requires integer");
+                    process::exit(2);
+                }
+                single_frame = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("ERR: invalid --frame '{}'", args[i + 1]);
+                    process::exit(2);
+                });
+                i += 2;
+            }
+            "--total-frames" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --total-frames requires integer");
+                    process::exit(2);
+                }
+                total_frames_opt = Some(args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("ERR: invalid --total-frames '{}'", args[i + 1]);
+                    process::exit(2);
+                }));
+                i += 2;
+            }
+            "--fps" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --fps requires integer");
+                    process::exit(2);
+                }
+                fps = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("ERR: invalid --fps '{}'", args[i + 1]);
+                    process::exit(2);
+                });
+                i += 2;
+            }
+            "--quality" => {
+                if i + 1 >= args.len() {
+                    eprintln!("ERR: --quality requires 1..100");
+                    process::exit(2);
+                }
+                jpeg_quality = args[i + 1].parse().unwrap_or_else(|_| {
+                    eprintln!("ERR: invalid --quality '{}'", args[i + 1]);
+                    process::exit(2);
+                });
+                i += 2;
+            }
+            "--breakdown" => {
+                breakdown = true;
+                i += 1;
+            }
+            "--no-denoise" => {
+                force_no_denoise = true;
+                i += 1;
             }
             "--view" => {
                 if i + 1 >= args.len() {
@@ -249,33 +448,229 @@ fn main() {
         eprintln!("ERR: `forma draw` requires `--out blueprint.svg`");
         process::exit(2);
     }
+    if is_film_cmd && out_path.is_none() {
+        eprintln!("ERR: `forma film` requires `--out commercial.mp4` (or `.mov`)");
+        process::exit(2);
+    }
 
-    let src = match in_file.as_deref() {
-        None | Some("-") => {
-            let mut buf = String::new();
-            if let Err(e) = io::stdin().read_to_string(&mut buf) {
-                eprintln!("ERR: stdin read failed: {e}");
+    let src = read_script_source(in_file.as_deref());
+
+    // =========================================================================
+    // `forma film` — Standalone Pure-Rust Animation, Breakdown & Video Masterer
+    // =========================================================================
+    if is_film_cmd {
+        let out_file = out_path.unwrap();
+        let w = width.unwrap_or(1280);
+        let h = height.unwrap_or(720);
+        let mode = RenderMode::parse(&render_mode_str).unwrap_or_else(|e| {
+            eprintln!("ERR: {e}");
+            process::exit(2);
+        });
+        let (f_start, f_end) = frame_range;
+        let total = total_frames_opt.unwrap_or(f_end);
+        let n_frames = f_end - f_start + 1;
+        let backend_name = active_compute_backend(compute_device);
+        eprintln!(
+            "forma film: backend={} | {}x{} @ {}fps | frames {}..={} | {} spp{}",
+            backend_name,
+            w,
+            h,
+            fps,
+            f_start,
+            f_end,
+            samples,
+            if breakdown { " | breakdown" } else { "" }
+        );
+        let t0 = Instant::now();
+
+        let mut jpeg_frames: Vec<Vec<u8>> = Vec::with_capacity(n_frames);
+        let mut last_cues = Vec::new();
+
+        for (idx, f) in (f_start..=f_end).enumerate() {
+            let mut scene = Scene::new();
+            scene.strict_manifold = strict;
+            if let Some(u) = unit {
+                scene.unit = u;
+            }
+            inject_time_vars(&mut scene, f, total, fps);
+            if let Err(e) = eval_script(&mut scene, dialect, &src) {
+                eprintln!("ERR: frame {f}: {e}");
                 process::exit(1);
             }
-            buf
+            if force_no_denoise {
+                scene.studio.post.denoise = false;
+            }
+            if idx == 0 {
+                last_cues = scene.studio.audio_cues.clone();
+            }
+
+            let rgb = if breakdown {
+                // Automatic @leaf_sanren style Clay -> Wireframe -> PBR laser-scan breakdown intro!
+                // First 1/3 of frames (up to 135 frames) executes the 3-stage laser wipe; remainder is pure PBR.
+                let intro_n = n_frames.min(135);
+                if idx < intro_n {
+                    let p1 = (intro_n as f32 * 0.26) as usize;
+                    let w1 = (intro_n as f32 * 0.14).max(6.0) as usize;
+                    let p2 = (intro_n as f32 * 0.58) as usize;
+                    let w2 = w1;
+                    let clay_spp = (samples / 2).max(6);
+                    let wire_spp = (samples / 3).max(4);
+                    if idx < p1 {
+                        let mut c = scene
+                            .render_pbr_rgb_with_device(None, w, h, clay_spp, RenderMode::Clay, compute_device)
+                            .unwrap_or_else(|e| {
+                                eprintln!("ERR: clay frame {f}: {e}");
+                                process::exit(1);
+                            });
+                        let fade = (idx as f32 / 10.0).min(1.0);
+                        draw_hud_badge(&mut c, w, h, "01 / CLAY MODEL", "PURE-RUST PARAMETRIC CAD GEOMETRY", fade);
+                        c
+                    } else if idx < p1 + w1 {
+                        let u = (idx - p1) as f32 / (w1.saturating_sub(1).max(1)) as f32;
+                        let scan_x = u * u * (3.0 - 2.0 * u);
+                        let mut c = scene
+                            .render_pbr_rgb_with_device(None, w, h, clay_spp, RenderMode::Clay, compute_device)
+                            .unwrap_or_else(|e| {
+                                eprintln!("ERR: clay frame {f}: {e}");
+                                process::exit(1);
+                            });
+                        let mut wr = scene
+                            .render_pbr_rgb_with_device(None, w, h, wire_spp, RenderMode::Wireframe, compute_device)
+                            .unwrap_or_else(|e| {
+                                eprintln!("ERR: wireframe frame {f}: {e}");
+                                process::exit(1);
+                            });
+                        draw_hud_badge(&mut c, w, h, "01 / CLAY MODEL", "PURE-RUST PARAMETRIC CAD GEOMETRY", 1.0);
+                        draw_hud_badge(&mut wr, w, h, "02 / CAD WIREFRAME", "SAH-BVH WATERTIGHT TOPOLOGY", 1.0);
+                        compose_laser_wipe(&wr, &c, w, h, scan_x, [0.80, 0.93, 1.0])
+                    } else if idx < p2 {
+                        let mut wr = scene
+                            .render_pbr_rgb_with_device(None, w, h, wire_spp, RenderMode::Wireframe, compute_device)
+                            .unwrap_or_else(|e| {
+                                eprintln!("ERR: wireframe frame {f}: {e}");
+                                process::exit(1);
+                            });
+                        draw_hud_badge(&mut wr, w, h, "02 / CAD WIREFRAME", "SAH-BVH WATERTIGHT TOPOLOGY", 1.0);
+                        wr
+                    } else if idx < p2 + w2 {
+                        let u = (idx - p2) as f32 / (w2.saturating_sub(1).max(1)) as f32;
+                        let scan_x = u * u * (3.0 - 2.0 * u);
+                        let mut wr = scene
+                            .render_pbr_rgb_with_device(None, w, h, wire_spp, RenderMode::Wireframe, compute_device)
+                            .unwrap_or_else(|e| {
+                                eprintln!("ERR: wireframe frame {f}: {e}");
+                                process::exit(1);
+                            });
+                        let mut hr = scene
+                            .render_pbr_rgb_with_device(None, w, h, samples, RenderMode::Pbr, compute_device)
+                            .unwrap_or_else(|e| {
+                                eprintln!("ERR: pbr frame {f}: {e}");
+                                process::exit(1);
+                            });
+                        draw_hud_badge(&mut wr, w, h, "02 / CAD WIREFRAME", "SAH-BVH WATERTIGHT TOPOLOGY", 1.0);
+                        draw_hud_badge(&mut hr, w, h, "03 / PBR PATH TRACE", "GPU METAL GGX · AGX · STARLIGHT", 1.0);
+                        compose_laser_wipe(&hr, &wr, w, h, scan_x, [0.94, 0.97, 1.0])
+                    } else {
+                        let mut hr = scene
+                            .render_pbr_rgb_with_device(None, w, h, samples, RenderMode::Pbr, compute_device)
+                            .unwrap_or_else(|e| {
+                                eprintln!("ERR: pbr frame {f}: {e}");
+                                process::exit(1);
+                            });
+                        let rem = intro_n.saturating_sub(idx);
+                        let alpha = if rem < 12 { rem as f32 / 12.0 } else { 1.0 };
+                        draw_hud_badge(&mut hr, w, h, "03 / PBR PATH TRACE", "GPU METAL GGX · AGX · STARLIGHT", alpha);
+                        hr
+                    }
+                } else {
+                    scene
+                        .render_pbr_rgb_with_device(None, w, h, samples, mode, compute_device)
+                        .unwrap_or_else(|e| {
+                            eprintln!("ERR: render frame {f}: {e}");
+                            process::exit(1);
+                        })
+                }
+            } else {
+                scene
+                    .render_pbr_rgb_with_device(None, w, h, samples, mode, compute_device)
+                    .unwrap_or_else(|e| {
+                        eprintln!("ERR: render frame {f}: {e}");
+                        process::exit(1);
+                    })
+            };
+
+            jpeg_frames.push(encode_jpeg_rgb(w, h, &rgb, jpeg_quality));
+            if (idx + 1) % 10 == 0 || idx + 1 == n_frames {
+                eprintln!(
+                    "forma film: frame {}/{} ({:.1}s elapsed)",
+                    idx + 1,
+                    n_frames,
+                    t0.elapsed().as_secs_f64()
+                );
+            }
         }
-        Some(path) => match std::fs::read_to_string(path) {
-            Ok(s) => s,
+
+        let dur_s = n_frames as f64 / (fps.max(1) as f64);
+        let audio_pcm = if !last_cues.is_empty() {
+            let pcm = synthesize_audio(&last_cues, dur_s);
+            if let Some(ref wp) = audio_path {
+                if let Err(e) = write_wav(wp, &pcm) {
+                    eprintln!("ERR: wav write failed: {e}");
+                    process::exit(1);
+                }
+            }
+            Some(pcm)
+        } else {
+            None
+        };
+
+        match write_video(
+            &out_file,
+            w as u16,
+            h as u16,
+            fps,
+            &jpeg_frames,
+            audio_pcm.as_deref(),
+        ) {
+            Ok(codec_info) => {
+                println!(
+                    "OK [{:.2}s] film {}x{} @ {}fps ({} frames, {} spp, {}) -> {} [{}]",
+                    t0.elapsed().as_secs_f64(),
+                    w,
+                    h,
+                    fps,
+                    n_frames,
+                    samples,
+                    backend_name,
+                    out_file.display(),
+                    codec_info
+                );
+            }
             Err(e) => {
-                eprintln!("ERR: cannot read '{path}': {e}");
+                eprintln!("ERR: {e}");
                 process::exit(1);
             }
-        },
-    };
+        }
+        return;
+    }
 
+    // =========================================================================
+    // `forma eval` / `forma render` / `forma draw`
+    // =========================================================================
     let mut scene = Scene::new();
     scene.strict_manifold = strict;
     if let Some(u) = unit {
         scene.unit = u;
     }
+    if single_frame > 1 || total_frames_opt.is_some() {
+        inject_time_vars(&mut scene, single_frame, total_frames_opt.unwrap_or(single_frame), fps);
+    }
 
     match eval_script(&mut scene, dialect, &src) {
         Ok(obs) => {
+            if force_no_denoise {
+                scene.studio.post.denoise = false;
+            }
             if let Some(ref out) = out_path {
                 if export_scene {
                     if let Err(e) = scene.export_scene_path(out) {
@@ -288,10 +683,35 @@ fn main() {
                 }
             }
             if let Some(ref png) = render_path {
-                let res = if export_scene {
-                    scene.render_preview_scene_view(png, render_size, &render_view)
+                let res = if render_mode_str == "preview" {
+                    if export_scene {
+                        scene.render_preview_scene_view(png, render_size, &render_view)
+                    } else {
+                        scene.render_preview_view(png, None, render_size, &render_view)
+                    }
                 } else {
-                    scene.render_preview_view(png, None, render_size, &render_view)
+                    let mode = RenderMode::parse(&render_mode_str).unwrap_or_else(|e| {
+                        eprintln!("ERR: {e}");
+                        process::exit(2);
+                    });
+                    let rw = width.unwrap_or(1280);
+                    let rh = height.unwrap_or(720);
+                    let rt0 = Instant::now();
+                    let backend = active_compute_backend(compute_device);
+                    let r = scene.render_pbr_png_with_device(png, None, rw, rh, samples, mode, compute_device);
+                    if r.is_ok() && !as_json {
+                        eprintln!(
+                            "forma render: {}x{} {} spp ({:?}) on {} in {:.3}s -> {}",
+                            rw,
+                            rh,
+                            samples,
+                            mode,
+                            backend,
+                            rt0.elapsed().as_secs_f64(),
+                            png.display()
+                        );
+                    }
+                    r
                 };
                 if let Err(e) = res {
                     eprintln!("ERR: render failed: {e}");
@@ -307,6 +727,16 @@ fn main() {
                 if let Err(e) = res {
                     eprintln!("ERR: draw failed: {e}");
                     process::exit(1);
+                }
+            }
+            if let Some(ref wp) = audio_path {
+                if !scene.studio.audio_cues.is_empty() {
+                    let dur_s = total_frames_opt.unwrap_or(180) as f64 / fps.max(1) as f64;
+                    let pcm = synthesize_audio(&scene.studio.audio_cues, dur_s);
+                    if let Err(e) = write_wav(wp, &pcm) {
+                        eprintln!("ERR: wav write failed: {e}");
+                        process::exit(1);
+                    }
                 }
             }
             if as_json {

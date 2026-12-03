@@ -120,7 +120,20 @@ pub fn spec_topic(topic: &str) -> Result<&'static str, String> {
                - `.png` / `.svg`: render or draw all named scene parts together with their materials (no need to boolean-merge a dummy assembly).\n\
              - Prefix temporary/helper meshes with `_` (e.g. `_cut = ...`) so they stay local and do not appear in `scene.parts` or `scene: true` exports; remove an existing named part with `del(\"name\")`."
         ),
-        other => Err(format!("unknown spec topic '{other}' (valid: deform, curves, uv, remesh, scene)")),
+        "cinema" | "render" | "film" | "video" => Ok(
+            "Forma-Pipe // All-GPU Metal Cinema Path Tracer, Animation, Typography & Audio:\n\
+             - Materials: `mat(name, color=, metallic=, roughness=, coat=, coat_roughness=, ior=, transmission=, emission=, emission_strength=, micro_roughness=)`\n\
+             - Pivot Rotation: `rot(rx, ry, rz, pivot=(px,py,pz))` — animates mechanical hinges/knobs around exact axes\n\
+             - Animation math: `t` [0..1], `frame` [1..N], `fps`, `time` (seconds) injected by `forma film` / `forma render --frame`, plus `lerp(a,b,t)`, `smoothstep(e0,e1,x)`, `clamp(x,lo,hi)`, `min(a,b)`, `max(a,b)`, `pow(a,b)`, `step(e,x)`, `select(cond,a,b)`\n\
+             - Camera & World: `camera(pos=, target=, up=(0,0,1), lens=65, fstop=5.6, focus_dist=, blades=9)` | `world(color=, strength=)`\n\
+             - Lights: `light_area(pos=, target=, width=, height=, color=, strength=, gradient=true, visible=false)` | `light_spot(...)` | `light_point(...)`\n\
+             - Post-FX (GPU): `post(exposure=, contrast=, streaks=, streaks_threshold=, streaks_count=4, streaks_angle=32, bloom=, bloom_threshold=, bloom_radius=, denoise=true, vignette=, fade=1.0)`\n\
+             - Typography: `title(text=, subtitle=, eyebrow=, caption=, footer=, x=0.68, y=0.50, alpha=1.0, color=, divider=true)`\n\
+             - Audio: `audio_pad(root=73.42, gain=1.0)` | `audio_impact(at=, gain=)` | `audio_chime(at=, freq=, pan=)` | `audio_riser(at=, dur=)` | `audio_click(at=, gain=)`\n\
+             - CLI: `forma render [--device auto|gpu|cpu] --mode pbr|clay|wireframe --width 1920 --height 1080 --samples 64 --out shot.png script.forma`\n\
+             - Video: `forma film [--device auto|gpu|cpu] --width 1920 --height 1080 --fps 30 --frames 1..180 --samples 32 [--breakdown] --out commercial.mp4 script.forma`"
+        ),
+        other => Err(format!("unknown spec topic '{other}' (valid: deform, curves, uv, remesh, scene, cinema)")),
     }
 }
 

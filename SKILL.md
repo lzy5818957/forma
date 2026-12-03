@@ -1,11 +1,11 @@
 ---
 name: forma
-description: Create, modify, inspect, render, and export watertight 3D polyhedral models in milliseconds using Forma (a ~1.7 MB native / ~0.8 MB WASM pure-Rust headless 3D modeling engine). Use whenever a task involves 3D mesh/CAD generation, mechanical parts, gears, enclosures, brackets, threads, lofts, pipes, booleans, .glb/faceted .step/.3mf/.stl/.obj/.blend export, 4-view .png studio previews, or dimensioned .svg engineering blueprints.
+description: Create, modify, inspect, path-trace, animate, score, and master watertight 3D polyhedral models & luxury product videos in a ~1.7 MB zero-dependency pure-Rust binary (CLI, WASM, MCP). Use whenever a task involves 3D mesh/CAD generation, mechanical parts, photorealistic PBR rendering (GGX, DOF, AgX, starlight glare), multi-pass Clay/Wireframe breakdown videos, .glb/.step/.3mf/.stl/.obj/.png/.mov/.mp4 export, or dimensioned .svg engineering blueprints.
 ---
 
 # Forma — Headless 3D Modeling Skill
 
-Forma is a lightweight pure-Rust headless 3D modeling engine (~1.7 MB native / ~0.8 MB WASM) built for AI agents. It evaluates a compact declarative pipe language (`Forma-Pipe`) into strict, watertight polyhedral solid geometry in ~5–17 ms with zero GPU required.
+Forma is a lightweight pure-Rust headless 3D modeling & GPU cinema engine (~1.7 MB native / ~0.8 MB WASM) built for AI agents. It evaluates a compact declarative pipe language (`Forma-Pipe`) into strict, watertight polyhedral solid geometry in ~5–17 ms and automatically accelerates photorealistic PBR path tracing, denoising, optical glare, bloom, and AgX tonemapping across **all available GPUs** (native Apple Metal Compute on macOS via `--device auto|gpu|cpu`, with multi-threaded CPU fallback everywhere else).
 
 ## 1. Choose Your Interface
 
@@ -171,3 +171,19 @@ mug = _body | add(_handle)
 - **Batch multi-hole cuts:** Pass a coordinate list (or comprehension `[... for i in range(n)]`) to `cut(cyl(r, h), at=...)` instead of chaining separate `cut()` calls — it is faster and produces cleaner topology.
 - **Keep scenes clean:** Prefix intermediate meshes with `_` (`_cut`, `_body`) so only final parts enter `scene.parts`, or remove stale parts with `del("name")`.
 - **Strict verification:** Never deliver a mesh that fails `--strict` (`WT=ok NM=0`). `eval(strict=true)` auto-rolls back failures cleanly; use `tx(action="undo")` if a valid edit needs reverting.
+
+---
+
+## 6. Pure-Rust Cinema Path Tracer, Animation, Audio & Video (`forma render --mode pbr` / `forma film`)
+
+Run `forma spec --topic cinema` for the full reference. No Blender, GPU, or external crates required:
+
+- **Luxury PBR Materials:** `mat(name, color=, metallic=, roughness=, coat=, coat_roughness=, ior=, transmission=, emission=, emission_strength=, micro_roughness=)` + `rot(rx, ry, rz, pivot=(px,py,pz))`.
+- **Studio Camera & Softboxes:** `camera(pos=, target=, lens=65, fstop=5.6, blades=9)`, `world(color=, strength=)`, `light_area(pos=, target=, width=, height=, color=, strength=, gradient=true, visible=false)`, `light_spot(...)`, `light_point(...)`.
+- **Post-FX & Typography:** `post(exposure=, contrast=, streaks=, streaks_threshold=, bloom=, denoise=true, vignette=, fade=)`, `title(eyebrow=, text=, subtitle=, caption=, footer=, x=, y=, alpha=, divider=true)`.
+- **Procedural 48kHz Audio:** `audio_pad(root=73.42)`, `audio_impact(at=)`, `audio_chime(at=, freq=, pan=)`, `audio_riser(at=, dur=)`, `audio_click(at=)`.
+- **CLI Commands:**
+  ```bash
+  forma render --mode pbr|clay|wireframe --width 1280 --height 720 --samples 32 --out shot.png script.forma
+  forma film --width 1280 --height 720 --fps 24 --frames 1..288 --samples 24 --breakdown --out commercial.mp4 script.forma
+  ```
