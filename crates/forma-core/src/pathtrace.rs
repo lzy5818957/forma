@@ -13,6 +13,9 @@ use crate::math::Vec3;
 use crate::mesh::{Material, PolyMesh};
 use crate::postfx::{draw_title_overlay, postprocess_frame};
 use crate::studio::{ComputeDevice, PostConfig, RenderMode, StudioCamera, StudioConfig, StudioLight};
+use crate::texture::{load_hdr_cached, HdrEnvMap, Texture2D};
+use std::path::Path;
+use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 #[cfg(target_os = "macos")]
@@ -112,11 +115,15 @@ struct Tri {
     n1: F3,
     n2: F3,
     gn: F3,
+    uv0: [f32; 2],
+    uv1: [f32; 2],
+    uv2: [f32; 2],
     mat_idx: u16,
     /// Bitmask of real polygon edges (bit0: v0-v1, bit1: v1-v2, bit2: v2-v0) for crisp wireframe!
     edge_mask: u8,
     /// True if triangle belongs to a stage/plinth surface (kept reflective in Wireframe mode).
     is_stage: bool,
+    has_uv: bool,
 }
 
 impl Tri {
@@ -422,7 +429,7 @@ impl Bvh {
     }
 
     #[inline]
-    fn intersect(&self, ro: F3, rd: F3, t_max: f32) -> Option<Hit> {
+    fn intersect(&self, ro: F3, rd: F3, t_max: f32, mats: &[Material], textures: &[Arc<Texture2D>]) -> Option<Hit> {
         if self.nodes.is_empty() {
             return None;
         }
@@ -445,6 +452,21 @@ impl Bvh {
                 for ti in start..end {
                     let tri = &self.tris[ti];
                     if let Some((t, u, v)) = intersect_tri(ro, rd, tri, best_t) {
+                        let mat = &mats[tri.mat_idx as usize];
+                        if mat.alpha_cutoff > 1e-4 && tri.has_uv {
+                            if let Some(tid) = mat.base_color_tex {
+                                if let Some(tex) = textures.get(tid as usize) {
+                                    let wb = 1.0 - u - v;
+                                    let uv = [
+                                        tri.uv0[0] * wb + tri.uv1[0] * u + tri.uv2[0] * v,
+                                        tri.uv0[1] * wb + tri.uv1[1] * u + tri.uv2[1] * v,
+                                    ];
+                                    if tex.sample_alpha(uv) < mat.alpha_cutoff {
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                         best_t = t;
                         hit = Some(Hit {
                             t,
@@ -496,7 +518,7 @@ impl Bvh {
     }
 
     #[inline]
-    fn occluded(&self, ro: F3, rd: F3, t_max: f32) -> bool {
+    fn occluded(&self, ro: F3, rd: F3, t_max: f32, mats: &[Material], textures: &[Arc<Texture2D>]) -> bool {
         if self.nodes.is_empty() {
             return false;
         }
@@ -514,7 +536,23 @@ impl Bvh {
                 let start = node.left_or_first as usize;
                 let end = start + node.count as usize;
                 for ti in start..end {
-                    if intersect_tri(ro, rd, &self.tris[ti], t_max).is_some() {
+                    let tri = &self.tris[ti];
+                    if let Some((_t, u, v)) = intersect_tri(ro, rd, tri, t_max) {
+                        let mat = &mats[tri.mat_idx as usize];
+                        if mat.alpha_cutoff > 1e-4 && tri.has_uv {
+                            if let Some(tid) = mat.base_color_tex {
+                                if let Some(tex) = textures.get(tid as usize) {
+                                    let wb = 1.0 - u - v;
+                                    let uv = [
+                                        tri.uv0[0] * wb + tri.uv1[0] * u + tri.uv2[0] * v,
+                                        tri.uv0[1] * wb + tri.uv1[1] * u + tri.uv2[1] * v,
+                                    ];
+                                    if tex.sample_alpha(uv) < mat.alpha_cutoff {
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                         return true;
                     }
                 }
@@ -904,6 +942,8 @@ fn sample_bokeh_disk(blades: u32, u1: f32, u2: f32) -> (f32, f32) {
 struct PreparedScene {
     bvh: Bvh,
     mats: Vec<Material>,
+    textures: Vec<Arc<Texture2D>>,
+    hdri: Option<Arc<HdrEnvMap>>,
     areas: Vec<AreaCard>,
     spots: Vec<SpotLight>,
     points: Vec<PointLight>,
@@ -914,15 +954,17 @@ struct PreparedScene {
     time_sec: f32,
 }
 
-fn build_part_tris(part_name: &str, mesh: &PolyMesh) -> Option<(Vec<Material>, Vec<Tri>, Vec3, Vec3)> {
+fn build_part_tris(part_name: &str, mesh: &PolyMesh) -> Option<(Vec<Material>, Vec<Arc<Texture2D>>, Vec<Tri>, Vec3, Vec3)> {
     if mesh.faces.is_empty() || mesh.verts.is_empty() {
         return None;
     }
     let lname = part_name.to_lowercase();
-    let is_stage = lname.contains("plinth") || lname.contains("floor") || lname.contains("stage") || lname.contains("pedestal") || lname.contains("base");
+    let is_stage = mesh.textures.is_empty()
+        && (lname.contains("plinth") || lname.contains("floor") || lname.contains("stage") || lname.contains("pedestal") || lname.contains("base"));
 
+    let use_imported_vn = mesh.vert_normals.len() == mesh.verts.len();
     let mut smoothed_mesh;
-    let m_ref = if mesh.smooth_angle_deg.is_none() {
+    let m_ref = if !use_imported_vn && mesh.smooth_angle_deg.is_none() {
         smoothed_mesh = mesh.clone();
         smoothed_mesh.smooth_angle_deg = Some(32.0);
         smoothed_mesh.weighted_normals = true;
@@ -931,7 +973,11 @@ fn build_part_tris(part_name: &str, mesh: &PolyMesh) -> Option<(Vec<Material>, V
         mesh
     };
 
-    let corner_n = m_ref.compute_corner_normals();
+    let corner_n: Option<Vec<Vec<Vec3>>> = if use_imported_vn {
+        None
+    } else {
+        Some(m_ref.compute_corner_normals())
+    };
     let part_mats = if m_ref.materials.is_empty() {
         vec![Material::default()]
     } else {
@@ -946,15 +992,72 @@ fn build_part_tris(part_name: &str, mesh: &PolyMesh) -> Option<(Vec<Material>, V
         p_max = Vec3::new(p_max.x.max(v.x), p_max.y.max(v.y), p_max.z.max(v.z));
     }
 
-    let mut local_tris = Vec::with_capacity(m_ref.faces.len() * 2);
+    let mut local_tris = Vec::with_capacity(m_ref.faces.len());
     for (fi, f) in m_ref.faces.iter().enumerate() {
-        let gn = m_ref.face_normal(fi);
-        if gn.len_sq() <= 1e-18 || f.verts.len() < 3 {
+        let k = f.verts.len();
+        if k < 3 {
             continue;
         }
         let local_mat = (f.mat_id as usize).min(max_mat) as u16;
-        let k = f.verts.len();
-        let cns = &corner_n[fi];
+        let has_uv = f.uvs.len() == k;
+
+        // Ultra-fast path for triangle faces (100% of scanned GLB/glTF photogrammetry meshes!)
+        if k == 3 {
+            let a = f.verts[0];
+            let b = f.verts[1];
+            let c = f.verts[2];
+            let p0 = F3::from_vec3(m_ref.verts[a]);
+            let p1 = F3::from_vec3(m_ref.verts[b]);
+            let p2 = F3::from_vec3(m_ref.verts[c]);
+            let e1 = p1.sub(p0);
+            let e2 = p2.sub(p0);
+            let cr = e1.cross(e2);
+            if cr.len_sq() <= 1e-20 {
+                continue;
+            }
+            let gn_f = cr.norm();
+            let (n0, n1, n2) = if use_imported_vn {
+                (
+                    F3::from_vec3(m_ref.vert_normals[a]).norm(),
+                    F3::from_vec3(m_ref.vert_normals[b]).norm(),
+                    F3::from_vec3(m_ref.vert_normals[c]).norm(),
+                )
+            } else {
+                let cns = &corner_n.as_ref().unwrap()[fi];
+                (
+                    F3::from_vec3(cns[0]).norm(),
+                    F3::from_vec3(cns[1]).norm(),
+                    F3::from_vec3(cns[2]).norm(),
+                )
+            };
+            let (uv0, uv1, uv2) = if has_uv {
+                (f.uvs[0], f.uvs[1], f.uvs[2])
+            } else {
+                ([0.0, 0.0], [0.0, 0.0], [0.0, 0.0])
+            };
+            local_tris.push(Tri {
+                p0,
+                e1,
+                e2,
+                n0,
+                n1,
+                n2,
+                gn: gn_f,
+                uv0,
+                uv1,
+                uv2,
+                mat_idx: local_mat,
+                edge_mask: 7,
+                is_stage,
+                has_uv,
+            });
+            continue;
+        }
+
+        let gn = m_ref.face_normal(fi);
+        if gn.len_sq() <= 1e-18 {
+            continue;
+        }
         let find_corner = |vi: usize| -> usize { f.verts.iter().position(|&x| x == vi).unwrap_or(0) };
         let is_poly_edge = |ci_a: usize, ci_b: usize| -> bool { (ci_a + 1) % k == ci_b || (ci_b + 1) % k == ci_a };
         let gn_f = F3::from_vec3(gn);
@@ -974,31 +1077,58 @@ fn build_part_tris(part_name: &str, mesh: &PolyMesh) -> Option<(Vec<Material>, V
             if is_poly_edge(ca, cb) { mask |= 1; }
             if is_poly_edge(cb, cc) { mask |= 2; }
             if is_poly_edge(cc, ca) { mask |= 4; }
+            let (n0, n1, n2) = if use_imported_vn {
+                (
+                    F3::from_vec3(m_ref.vert_normals[a]).norm(),
+                    F3::from_vec3(m_ref.vert_normals[b]).norm(),
+                    F3::from_vec3(m_ref.vert_normals[c]).norm(),
+                )
+            } else {
+                let cns = &corner_n.as_ref().unwrap()[fi];
+                (
+                    F3::from_vec3(cns[ca]).norm(),
+                    F3::from_vec3(cns[cb]).norm(),
+                    F3::from_vec3(cns[cc]).norm(),
+                )
+            };
+            let (uv0, uv1, uv2) = if has_uv {
+                (f.uvs[ca], f.uvs[cb], f.uvs[cc])
+            } else {
+                ([0.0, 0.0], [0.0, 0.0], [0.0, 0.0])
+            };
             local_tris.push(Tri {
                 p0,
                 e1,
                 e2,
-                n0: F3::from_vec3(cns[ca]).norm(),
-                n1: F3::from_vec3(cns[cb]).norm(),
-                n2: F3::from_vec3(cns[cc]).norm(),
+                n0,
+                n1,
+                n2,
                 gn: gn_f,
+                uv0,
+                uv1,
+                uv2,
                 mat_idx: local_mat,
                 edge_mask: mask,
                 is_stage,
+                has_uv,
             });
         }
     }
-    Some((part_mats, local_tris, p_min, p_max))
+    Some((part_mats, m_ref.textures.clone(), local_tris, p_min, p_max))
 }
 
 fn prepare_scene(parts: &[(&str, &PolyMesh)], studio: &StudioConfig) -> Result<PreparedScene, String> {
     let mut tris = Vec::new();
     let mut mats = Vec::new();
+    let mut textures: Vec<Arc<Texture2D>> = Vec::new();
+    let mut tex_ptr_map: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
     let mut g_min = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
     let mut g_max = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
 
+    type BuiltPart = Option<(Vec<Material>, Vec<Arc<Texture2D>>, Vec<Tri>, Vec3, Vec3)>;
+
     // Multi-core parallel triangulation & corner-normal computation across scene parts!
-    let built_parts: Vec<Option<(Vec<Material>, Vec<Tri>, Vec3, Vec3)>> = {
+    let built_parts: Vec<BuiltPart> = {
         #[cfg(not(target_arch = "wasm32"))]
         if parts.len() >= 4 {
             let n_threads = std::thread::available_parallelism()
@@ -1006,7 +1136,7 @@ fn prepare_scene(parts: &[(&str, &PolyMesh)], studio: &StudioConfig) -> Result<P
                 .unwrap_or(4)
                 .min(parts.len());
             let chunk = parts.len().div_ceil(n_threads);
-            let mut chunks_out: Vec<Vec<Option<(Vec<Material>, Vec<Tri>, Vec3, Vec3)>>> = std::thread::scope(|scope| {
+            let mut chunks_out: Vec<Vec<BuiltPart>> = std::thread::scope(|scope| {
                 let mut handles = Vec::new();
                 for slice in parts.chunks(chunk) {
                     handles.push(scope.spawn(move || {
@@ -1026,7 +1156,29 @@ fn prepare_scene(parts: &[(&str, &PolyMesh)], studio: &StudioConfig) -> Result<P
     };
 
     for item in built_parts.into_iter().flatten() {
-        let (part_mats, mut local_tris, p_min, p_max) = item;
+        let (mut part_mats, part_tex, mut local_tris, p_min, p_max) = item;
+        // Deduplicate Arc<Texture2D> globally across scene instances so 20 trees share 1 GPU texture!
+        let mut tex_remap: Vec<u32> = Vec::with_capacity(part_tex.len());
+        for t in part_tex {
+            let key = Arc::as_ptr(&t) as usize;
+            let global_id = *tex_ptr_map.entry(key).or_insert_with(|| {
+                let id = textures.len() as u32;
+                textures.push(t);
+                id
+            });
+            tex_remap.push(global_id);
+        }
+        let remap_opt = |slot: Option<u32>| -> Option<u32> {
+            slot.and_then(|i| tex_remap.get(i as usize).copied())
+        };
+        for m in &mut part_mats {
+            m.base_color_tex = remap_opt(m.base_color_tex);
+            m.normal_tex = remap_opt(m.normal_tex);
+            m.metallic_roughness_tex = remap_opt(m.metallic_roughness_tex);
+            m.emissive_tex = remap_opt(m.emissive_tex);
+            m.occlusion_tex = remap_opt(m.occlusion_tex);
+        }
+
         let mat_base = mats.len() as u16;
         mats.extend(part_mats);
         g_min = Vec3::new(g_min.x.min(p_min.x), g_min.y.min(p_min.y), g_min.z.min(p_min.z));
@@ -1147,10 +1299,17 @@ fn prepare_scene(parts: &[(&str, &PolyMesh)], studio: &StudioConfig) -> Result<P
         }
     }
 
+    let hdri = match studio.sky.hdri_path.as_deref() {
+        Some(p) if !p.trim().is_empty() => Some(load_hdr_cached(Path::new(p))?),
+        _ => None,
+    };
+
     let bvh = Bvh::build(tris);
     Ok(PreparedScene {
         bvh,
         mats,
+        textures,
+        hdri,
         areas,
         spots,
         points,
@@ -1202,6 +1361,14 @@ fn fbm_2d_cpu(mut px: f32, mut py: f32) -> f32 {
 fn eval_cpu_sky(sc: &PreparedScene, rd: F3, include_disc: bool) -> F3 {
     if !sc.sky.enabled {
         return sc.world_col.mul(sc.world_str);
+    }
+    if let Some(ref hdri) = sc.hdri {
+        let c = hdri.sample_dir(
+            [rd.0, rd.1, rd.2],
+            sc.sky.hdri_rot_deg.to_radians(),
+            sc.sky.hdri_strength,
+        );
+        return F3(c[0], c[1], c[2]);
     }
     let sun_dir = F3::from_vec3(sc.sky.sun_dir).norm();
     let elev = rd.2.clamp(0.0, 1.0);
@@ -1314,7 +1481,7 @@ fn integrate_cpu_volume(sc: &PreparedScene, ro: F3, rd: F3, hit_t: f32, rng: &mu
         let mut scatter = fog_col.mul(
             0.36 + 0.42 * (0.5 + 0.5 * rd.2).clamp(0.0, 1.0) + 0.42 * mu.max(0.0).powf(3.0),
         );
-        if sc.sky.godrays > 1e-4 && sc.sky.sun_energy > 1e-4 && !sc.bvh.occluded(p, sun_dir, 320.0) {
+        if sc.sky.godrays > 1e-4 && sc.sky.sun_energy > 1e-4 && !sc.bvh.occluded(p, sun_dir, 320.0, &sc.mats, &sc.textures) {
             scatter = scatter.add(sun_col.mul(sc.sky.sun_energy * sc.sky.godrays * phase));
         }
         rad = rad.add(scatter.mul(tr * (1.0 - step_tr)));
@@ -1467,7 +1634,7 @@ fn trace_pbr(
 
     for bounce in 0..max_bounces {
         let is_primary = bounce == 0;
-        let hit_opt = sc.bvh.intersect(ro, rd, f32::INFINITY);
+        let hit_opt = sc.bvh.intersect(ro, rd, f32::INFINITY, &sc.mats, &sc.textures);
         let t_geom = hit_opt.as_ref().map_or(f32::INFINITY, |h| h.t);
 
         // Check ray intersection against physical softbox area lights!
@@ -1491,7 +1658,14 @@ fn trace_pbr(
         }
 
         let Some(hit) = hit_opt else {
-            radiance = radiance.add(throughput.mul3(eval_cpu_sky(sc, rd, is_primary || last_was_specular)));
+            let mut env = eval_cpu_sky(sc, rd, is_primary || last_was_specular);
+            if !is_primary && !last_was_specular {
+                let ep = env.max_comp();
+                if ep > 4.0 {
+                    env = env.mul(4.0 / ep);
+                }
+            }
+            radiance = radiance.add(throughput.mul3(env));
             break;
         };
 
@@ -1525,12 +1699,74 @@ fn trace_pbr(
         let v = rd.mul(-1.0);
 
         let mut base = F3(mat.color[0], mat.color[1], mat.color[2]);
-        let metallic = mat.metallic.clamp(0.0, 1.0);
+        let mut metallic = mat.metallic.clamp(0.0, 1.0);
         let mut rough = mat.roughness.clamp(0.012, 1.0);
         let mut coat = mat.coat.clamp(0.0, 1.0);
         let coat_rough = mat.coat_roughness.clamp(0.008, 1.0);
         let ior = mat.ior.clamp(1.01, 3.0);
         let mut proc_emit = F3::ZERO;
+
+        // Full glTF 2.0 PBR Texture Sampling (100% parity with pathtrace.metal!)
+        let mut uv = [0.0f32; 2];
+        if tri.has_uv {
+            uv = [
+                tri.uv0[0] * w_bary + tri.uv1[0] * hit.u + tri.uv2[0] * hit.v,
+                tri.uv0[1] * w_bary + tri.uv1[1] * hit.u + tri.uv2[1] * hit.v,
+            ];
+            if let Some(tid) = mat.base_color_tex {
+                if let Some(tex) = sc.textures.get(tid as usize) {
+                    let tc = tex.sample_bilinear(uv);
+                    base = base.mul3(F3(tc[0], tc[1], tc[2]));
+                }
+            }
+            if let Some(tid) = mat.metallic_roughness_tex {
+                if let Some(tex) = sc.textures.get(tid as usize) {
+                    let mr = tex.sample_bilinear(uv);
+                    rough = (rough * mr[1]).clamp(0.012, 1.0);
+                    metallic = (metallic * mr[2]).clamp(0.0, 1.0);
+                }
+            }
+            if let Some(tid) = mat.occlusion_tex {
+                if let Some(tex) = sc.textures.get(tid as usize) {
+                    let ao = tex.sample_bilinear(uv)[0];
+                    let w_ao = (mat.occlusion_strength * 0.72).clamp(0.0, 1.0);
+                    base = base.mul(1.0 + (ao - 1.0) * w_ao);
+                }
+            }
+            if let Some(tid) = mat.normal_tex {
+                if let Some(tex) = sc.textures.get(tid as usize) {
+                    let d1x = tri.uv1[0] - tri.uv0[0];
+                    let d1y = tri.uv1[1] - tri.uv0[1];
+                    let d2x = tri.uv2[0] - tri.uv0[0];
+                    let d2y = tri.uv2[1] - tri.uv0[1];
+                    let det = d1x * d2y - d1y * d2x;
+                    if det.abs() > 1e-10 {
+                        let inv_det = 1.0 / det;
+                        let t_raw = tri.e1.mul(d2y).sub(tri.e2.mul(d1y)).mul(inv_det);
+                        let b_raw = tri.e2.mul(d1x).sub(tri.e1.mul(d2x)).mul(inv_det);
+                        let t_orth = t_raw.sub(n.mul(n.dot(t_raw)));
+                        let t_len2 = t_orth.len_sq();
+                        if t_len2 > 1e-10 {
+                            let t_vec = t_orth.mul(1.0 / t_len2.sqrt());
+                            let mut b_vec = n.cross(t_vec);
+                            if b_vec.dot(b_raw.mul(-1.0)) < 0.0 {
+                                b_vec = b_vec.mul(-1.0);
+                            }
+                            let ns = tex.sample_bilinear(uv);
+                            let nmx = (ns[0] * 2.0 - 1.0) * mat.normal_scale;
+                            let nmy = (ns[1] * 2.0 - 1.0) * mat.normal_scale;
+                            let nmz = (ns[2] * 2.0 - 1.0).max(0.05);
+                            let mut perturbed = t_vec.mul(nmx).add(b_vec.mul(nmy)).add(n.mul(nmz)).norm();
+                            let ndg = perturbed.dot(gn);
+                            if ndg < 0.02 {
+                                perturbed = perturbed.add(gn.mul(0.04 - ndg)).norm();
+                            }
+                            n = perturbed;
+                        }
+                    }
+                }
+            }
+        }
 
         if mat.shader != 0 {
             apply_cpu_procedural_shader(
@@ -1560,6 +1796,14 @@ fn trace_pbr(
         // Emissive mesh (with indirect-bounce firefly clamping matching pathtrace.metal!)
         if mat.emission_strength > 1e-4 {
             let mut em = F3(mat.emission[0], mat.emission[1], mat.emission[2]).mul(mat.emission_strength);
+            if tri.has_uv {
+                if let Some(tid) = mat.emissive_tex {
+                    if let Some(tex) = sc.textures.get(tid as usize) {
+                        let ec = tex.sample_bilinear(uv);
+                        em = em.mul3(F3(ec[0], ec[1], ec[2]));
+                    }
+                }
+            }
             if !is_primary {
                 let em_peak = em.max_comp();
                 if em_peak > 3.2 {
@@ -1586,13 +1830,13 @@ fn trace_pbr(
             let sun_li = F3(sc.sky.sun_color[0], sc.sky.sun_color[1], sc.sky.sun_color[2]).mul(sc.sky.sun_energy);
             let ndl = n.dot(ldir);
             if ndl > 1e-4 {
-                if !sc.bvh.occluded(shadow_ro, ldir, 420.0) {
+                if !sc.bvh.occluded(shadow_ro, ldir, 420.0, &sc.mats, &sc.textures) {
                     let brdf = eval_brdf(n, v, ldir, base, metallic, rough, coat, coat_rough, ior);
                     radiance = radiance.add(throughput.mul3(brdf.mul3(sun_li).mul(ndl)));
                 }
             } else if mat.subsurface > 1e-4 {
                 let back_ndl = (-ndl).max(0.0);
-                if back_ndl > 1e-4 && !sc.bvh.occluded(hit_p.add(ldir.mul(1.5e-3)), ldir, 420.0) {
+                if back_ndl > 1e-4 && !sc.bvh.occluded(hit_p.add(ldir.mul(1.5e-3)), ldir, 420.0, &sc.mats, &sc.textures) {
                     let sss_tint = base.mul3(F3(1.22, 0.78, 0.34));
                     radiance = radiance.add(throughput.mul3(sss_tint.mul3(sun_li).mul(mat.subsurface * 0.44 * back_ndl)));
                 }
@@ -1612,7 +1856,7 @@ fn trace_pbr(
                 let ldir = to_l.mul(1.0 / dist.max(1e-6));
                 let cos_l = (-ldir.dot(ac.normal)).max(0.0);
                 let ndl = n.dot(ldir);
-                if ndl > 1e-4 && cos_l > 1e-4 && !sc.bvh.occluded(shadow_ro, ldir, dist - 3e-4) {
+                if ndl > 1e-4 && cos_l > 1e-4 && !sc.bvh.occluded(shadow_ro, ldir, dist - 3e-4, &sc.mats, &sc.textures) {
                     let le = ac.eval_emission(su, sv);
                     let brdf = eval_brdf(n, v, ldir, base, metallic, rough, coat, coat_rough, ior);
                     let geom = (ndl * cos_l * ac.area / dist2.max(1e-4)).min(12.0);
@@ -1638,7 +1882,7 @@ fn trace_pbr(
             let cos_ang = (-ldir.dot(sp.dir)).max(0.0);
             if cos_ang > sp.cos_outer {
                 let ndl = n.dot(ldir);
-                if ndl > 1e-4 && !sc.bvh.occluded(shadow_ro, ldir, dist - 3e-4) {
+                if ndl > 1e-4 && !sc.bvh.occluded(shadow_ro, ldir, dist - 3e-4, &sc.mats, &sc.textures) {
                     let t_spot = ((cos_ang - sp.cos_outer) / (sp.cos_inner - sp.cos_outer).max(1e-5)).clamp(0.0, 1.0);
                     let spot_falloff = t_spot * t_spot * (3.0 - 2.0 * t_spot);
                     let brdf = eval_brdf(n, v, ldir, base, metallic, rough, coat, coat_rough, ior);
@@ -1669,7 +1913,7 @@ fn trace_pbr(
                 let ldir = to_l.mul(1.0 / dist.max(1e-6));
                 let ndl = n.dot(ldir);
                 if ndl > 1e-4 {
-                    if !sc.bvh.occluded(shadow_ro, ldir, dist - 3e-4) {
+                    if !sc.bvh.occluded(shadow_ro, ldir, dist - 3e-4, &sc.mats, &sc.textures) {
                         let brdf = eval_brdf(n, v, ldir, base, metallic, rough, coat, coat_rough, ior);
                         let li = pt.color.mul(pt.energy / (4.0 * std::f32::consts::PI * dist2.max(1e-4)));
                         let mut contrib = throughput.mul3(brdf.mul3(li).mul(ndl));
@@ -1683,7 +1927,7 @@ fn trace_pbr(
                     }
                 } else if mat.subsurface > 1e-4 && dist < 24.0 {
                     let back_ndl = (-ndl).max(0.0);
-                    if back_ndl > 1e-4 && !sc.bvh.occluded(hit_p.add(ldir.mul(1.5e-3)), ldir, dist - 2e-3) {
+                    if back_ndl > 1e-4 && !sc.bvh.occluded(hit_p.add(ldir.mul(1.5e-3)), ldir, dist - 2e-3, &sc.mats, &sc.textures) {
                         let li = pt.color.mul(pt.energy / (4.0 * std::f32::consts::PI * dist2.max(1e-4)));
                         radiance = radiance.add(throughput.mul3(base.mul3(li).mul(mat.subsurface * 0.36 * back_ndl)));
                     }
@@ -1803,7 +2047,7 @@ fn trace_pbr(
 
 /// Museum Porcelain Clay pass with real raytraced cosine-weighted hemisphere ambient occlusion.
 fn trace_clay(sc: &PreparedScene, ro: F3, rd: F3, rng: &mut Rng) -> (F3, F3, F3, f32) {
-    let Some(hit) = sc.bvh.intersect(ro, rd, f32::INFINITY) else {
+    let Some(hit) = sc.bvh.intersect(ro, rd, f32::INFINITY, &sc.mats, &sc.textures) else {
         return (F3(0.055, 0.060, 0.070), F3(0.055, 0.060, 0.070), F3(0.0, 0.0, 1.0), f32::INFINITY);
     };
     let tri = &sc.bvh.tris[hit.tri_idx];
@@ -1823,7 +2067,7 @@ fn trace_clay(sc: &PreparedScene, ro: F3, rd: F3, rng: &mut Rng) -> (F3, F3, F3,
     for _ in 0..AO_RAYS {
         let l_loc = sample_cosine_hemisphere(rng.f32(), rng.f32());
         let ldir = t1.mul(l_loc.0).add(t2.mul(l_loc.1)).add(n.mul(l_loc.2)).norm();
-        if !sc.bvh.occluded(shadow_ro, ldir, ao_dist) {
+        if !sc.bvh.occluded(shadow_ro, ldir, ao_dist, &sc.mats, &sc.textures) {
             unocc += 1.0;
         }
     }
@@ -1832,7 +2076,7 @@ fn trace_clay(sc: &PreparedScene, ro: F3, rd: F3, rng: &mut Rng) -> (F3, F3, F3,
     // Soft museum key + rim + sky hemisphere fill
     let key_dir = F3(-0.55, -0.60, 0.58).norm();
     let rim_dir = F3(0.65, 0.52, 0.55).norm();
-    let key_vis = if !sc.bvh.occluded(shadow_ro, key_dir, ao_dist * 8.0) { 1.0 } else { 0.25 };
+    let key_vis = if !sc.bvh.occluded(shadow_ro, key_dir, ao_dist * 8.0, &sc.mats, &sc.textures) { 1.0 } else { 0.25 };
     let diff = n.dot(key_dir).max(0.0) * 0.85 * key_vis
         + n.dot(rim_dir).max(0.0) * 0.32
         + (0.35 + 0.25 * n.2.clamp(-1.0, 1.0));
@@ -1854,7 +2098,7 @@ fn trace_wireframe(sc: &PreparedScene, mut ro: F3, mut rd: F3, _rng: &mut Rng) -
     let mut g_depth = f32::INFINITY;
 
     for bounce in 0..2 {
-        let Some(hit) = sc.bvh.intersect(ro, rd, f32::INFINITY) else {
+        let Some(hit) = sc.bvh.intersect(ro, rd, f32::INFINITY, &sc.mats, &sc.textures) else {
             radiance = radiance.add(F3(0.008, 0.013, 0.024).mul(weight));
             break;
         };
@@ -1959,6 +2203,10 @@ pub struct PreparedFrame {
     gpu_spots: Vec<crate::gpu_metal::GpuSpotLight>,
     #[cfg(target_os = "macos")]
     gpu_points: Vec<crate::gpu_metal::GpuPointLight>,
+    #[cfg(target_os = "macos")]
+    gpu_tex_descs: Vec<crate::gpu_metal::GpuTexDesc>,
+    #[cfg(target_os = "macos")]
+    gpu_texels: Vec<[u8; 4]>,
 }
 
 /// Build a reusable `PreparedFrame` (parallel corner normals + parallel SAH-BVH + pre-packed GPU buffers).
@@ -1991,9 +2239,9 @@ pub fn prepare_studio_frame(
     };
 
     #[cfg(target_os = "macos")]
-    let (gpu_nodes, gpu_tris, gpu_mats, gpu_areas, gpu_spots, gpu_points) = {
+    let (gpu_nodes, gpu_tris, gpu_mats, gpu_areas, gpu_spots, gpu_points, gpu_tex_descs, gpu_texels) = {
         use crate::gpu_metal::{
-            GpuAreaLight, GpuBvhNode, GpuMat, GpuPointLight, GpuSpotLight, GpuTri,
+            GpuAreaLight, GpuBvhNode, GpuMat, GpuPointLight, GpuSpotLight, GpuTexDesc, GpuTri, NO_TEX,
         };
         let gpu_nodes = prepared
             .bvh
@@ -2018,13 +2266,16 @@ pub fn prepare_studio_frame(
                 e2: t.e2.to_arr(),
                 is_stage: if t.is_stage { 1 } else { 0 },
                 n0: t.n0.to_arr(),
-                _p0: 0.0,
+                uv0_x: t.uv0[0],
                 n1: t.n1.to_arr(),
-                _p1: 0.0,
+                uv0_y: t.uv0[1],
                 n2: t.n2.to_arr(),
-                _p2: 0.0,
+                uv1_x: t.uv1[0],
                 gn: t.gn.to_arr(),
-                _p3: 0.0,
+                uv1_y: t.uv1[1],
+                uv2: t.uv2,
+                has_uv: if t.has_uv { 1 } else { 0 },
+                _pad: 0,
             })
             .collect();
         let gpu_mats = prepared
@@ -2044,10 +2295,33 @@ pub fn prepare_studio_frame(
                 subsurface: m.subsurface,
                 shader_id: m.shader,
                 shader_scale: m.shader_scale,
-                _pad0: 0.0,
-                _pad1: 0.0,
+                normal_scale: m.normal_scale,
+                alpha_cutoff: m.alpha_cutoff,
+                base_tex: m.base_color_tex.unwrap_or(NO_TEX),
+                norm_tex: m.normal_tex.unwrap_or(NO_TEX),
+                mr_tex: m.metallic_roughness_tex.unwrap_or(NO_TEX),
+                em_tex: m.emissive_tex.unwrap_or(NO_TEX),
+                occ_tex: m.occlusion_tex.unwrap_or(NO_TEX),
+                occ_strength: m.occlusion_strength,
+                _pad0: 0,
+                _pad1: 0,
             })
             .collect();
+        let mut gpu_tex_descs = Vec::with_capacity(prepared.textures.len());
+        let total_px: usize = prepared.textures.iter().map(|t| (t.width as usize) * (t.height as usize)).sum();
+        let mut gpu_texels: Vec<[u8; 4]> = Vec::with_capacity(total_px);
+        for t in &prepared.textures {
+            let offset = gpu_texels.len() as u32;
+            gpu_tex_descs.push(GpuTexDesc {
+                offset,
+                width: t.width,
+                height: t.height,
+                flags: if t.is_srgb { 1 } else { 0 },
+            });
+            for px in t.rgba.chunks_exact(4) {
+                gpu_texels.push([px[0], px[1], px[2], px[3]]);
+            }
+        }
         let gpu_areas = prepared
             .areas
             .iter()
@@ -2090,7 +2364,7 @@ pub fn prepare_studio_frame(
                 radius: p.radius,
             })
             .collect();
-        (gpu_nodes, gpu_tris, gpu_mats, gpu_areas, gpu_spots, gpu_points)
+        (gpu_nodes, gpu_tris, gpu_mats, gpu_areas, gpu_spots, gpu_points, gpu_tex_descs, gpu_texels)
     };
 
     Ok(PreparedFrame {
@@ -2111,6 +2385,10 @@ pub fn prepare_studio_frame(
         gpu_spots,
         #[cfg(target_os = "macos")]
         gpu_points,
+        #[cfg(target_os = "macos")]
+        gpu_tex_descs,
+        #[cfg(target_os = "macos")]
+        gpu_texels,
     })
 }
 
@@ -2139,7 +2417,7 @@ impl PreparedFrame {
             0.0
         };
         let max_bounces = match self.mode {
-            RenderMode::Pbr => if self.prepared.sky.enabled { 3 } else { 7 },
+            RenderMode::Pbr => if self.prepared.sky.enabled { 4 } else { 7 },
             RenderMode::Clay => 1,
             RenderMode::Wireframe => 2,
         };
@@ -2197,6 +2475,10 @@ impl PreparedFrame {
             godray_g: self.prepared.sky.godray_g,
             time_sec: self.prepared.time_sec,
             sky_enabled: if self.prepared.sky.enabled { 1 } else { 0 },
+            hdri_width: self.prepared.hdri.as_ref().map_or(0, |h| h.width),
+            hdri_height: self.prepared.hdri.as_ref().map_or(0, |h| h.height),
+            hdri_rot_rad: self.prepared.sky.hdri_rot_deg.to_radians(),
+            hdri_strength: self.prepared.sky.hdri_strength,
         }
     }
 
@@ -2338,6 +2620,11 @@ impl PreparedFrame {
         let h = height.clamp(64, 2160);
         let spp = samples.clamp(1, 512);
         let params = self.build_gpu_params(w, h, spp, 0, h);
+        let hdri_slice: &[[f32; 4]] = self
+            .prepared
+            .hdri
+            .as_ref()
+            .map_or(&[], |e| e.pixels.as_slice());
         let mut rgb = crate::gpu_metal::render_metal_gpu_rgb(
             &self.gpu_nodes,
             &self.gpu_tris,
@@ -2345,6 +2632,9 @@ impl PreparedFrame {
             &self.gpu_areas,
             &self.gpu_spots,
             &self.gpu_points,
+            &self.gpu_tex_descs,
+            &self.gpu_texels,
+            hdri_slice,
             params,
             &self.post_cfg,
             self.fade,
@@ -2400,6 +2690,12 @@ impl PreparedFrame {
         let gpu_rows = h - cpu_rows;
         let gpu_params = self.build_gpu_params(w, h, spp, cpu_rows, gpu_rows);
 
+        let hdri_slice: &[[f32; 4]] = self
+            .prepared
+            .hdri
+            .as_ref()
+            .map_or(&[], |e| e.pixels.as_slice());
+
         // Dispatch ALL Metal GPUs on [cpu_rows..h] and ALL CPU cores on [0..cpu_rows] simultaneously!
         let (gpu_res, cpu_res) = std::thread::scope(|scope| {
             let gpu_handle = scope.spawn(|| {
@@ -2411,6 +2707,9 @@ impl PreparedFrame {
                     &self.gpu_areas,
                     &self.gpu_spots,
                     &self.gpu_points,
+                    &self.gpu_tex_descs,
+                    &self.gpu_texels,
+                    hdri_slice,
                     gpu_params,
                 );
                 (r, t0.elapsed().as_secs_f64().max(1e-4))

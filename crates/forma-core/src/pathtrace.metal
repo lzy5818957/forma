@@ -1,6 +1,13 @@
 #include <metal_stdlib>
 using namespace metal;
 
+struct GpuTexDesc {
+    uint offset;
+    uint width;
+    uint height;
+    uint flags; // bit 0: is_srgb
+};
+
 struct GpuBvhNode {
     packed_float3 bmin;
     uint left_or_first;
@@ -16,13 +23,16 @@ struct GpuTri {
     packed_float3 e2;
     uint is_stage;
     packed_float3 n0;
-    float _p0;
+    float uv0_x;
     packed_float3 n1;
-    float _p1;
+    float uv0_y;
     packed_float3 n2;
-    float _p2;
+    float uv1_x;
     packed_float3 gn;
-    float _p3;
+    float uv1_y;
+    packed_float2 uv2;
+    uint has_uv;
+    uint _pad;
 };
 
 struct GpuMat {
@@ -39,8 +49,16 @@ struct GpuMat {
     float subsurface;
     uint shader_id;
     float shader_scale;
-    float _pad0;
-    float _pad1;
+    float normal_scale;
+    float alpha_cutoff;
+    uint base_tex;
+    uint norm_tex;
+    uint mr_tex;
+    uint em_tex;
+    uint occ_tex;
+    float occ_strength;
+    uint _pad0;
+    uint _pad1;
 };
 
 struct GpuAreaLight {
@@ -116,6 +134,10 @@ struct GpuParams {
     float godray_g;
     float time_sec;
     uint sky_enabled;
+    uint hdri_width;
+    uint hdri_height;
+    float hdri_rot_rad;
+    float hdri_strength;
 };
 
 struct DenoiseParams {
@@ -193,10 +215,119 @@ inline float fbm_2d_fast(float2 p) {
     return v;
 }
 
-// Physically-inspired atmospheric sunset/daylight sky dome + backlit cloud deck + solar disc
-inline float3 eval_sky_dome(float3 rd, constant GpuParams& P, bool include_disc) {
+inline float srgb_to_lin_fast(float c) {
+    float x = clamp(c, 0.0f, 1.0f);
+    return x * (x * (x * 0.305306011f + 0.682171111f) + 0.012522878f);
+}
+
+inline float4 sample_tex2d(
+    device const GpuTexDesc* tex_descs,
+    device const uchar4* texels,
+    uint tex_idx,
+    float2 uv
+) {
+    GpuTexDesc td = tex_descs[tex_idx];
+    if (td.width == 0u || td.height == 0u) return float4(1.0f);
+    float u = fract(uv.x);
+    float v = fract(uv.y);
+    float fx = u * float(td.width) - 0.5f;
+    float fy = v * float(td.height) - 0.5f;
+    int ix0 = int(floor(fx));
+    int iy0 = int(floor(fy));
+    float tx = fx - float(ix0);
+    float ty = fy - float(iy0);
+    int w = int(td.width);
+    int h = int(td.height);
+    uint x0 = uint(((ix0 % w) + w) % w);
+    uint x1 = (x0 + 1u) % td.width;
+    uint y0 = uint(((iy0 % h) + h) % h);
+    uint y1 = (y0 + 1u) % td.height;
+    bool is_srgb = (td.flags & 1u) != 0u;
+
+    uchar4 p00 = texels[td.offset + y0 * td.width + x0];
+    uchar4 p10 = texels[td.offset + y0 * td.width + x1];
+    uchar4 p01 = texels[td.offset + y1 * td.width + x0];
+    uchar4 p11 = texels[td.offset + y1 * td.width + x1];
+
+    float4 c00 = float4(p00) * (1.0f / 255.0f);
+    float4 c10 = float4(p10) * (1.0f / 255.0f);
+    float4 c01 = float4(p01) * (1.0f / 255.0f);
+    float4 c11 = float4(p11) * (1.0f / 255.0f);
+    if (is_srgb) {
+        c00.xyz = float3(srgb_to_lin_fast(c00.x), srgb_to_lin_fast(c00.y), srgb_to_lin_fast(c00.z));
+        c10.xyz = float3(srgb_to_lin_fast(c10.x), srgb_to_lin_fast(c10.y), srgb_to_lin_fast(c10.z));
+        c01.xyz = float3(srgb_to_lin_fast(c01.x), srgb_to_lin_fast(c01.y), srgb_to_lin_fast(c01.z));
+        c11.xyz = float3(srgb_to_lin_fast(c11.x), srgb_to_lin_fast(c11.y), srgb_to_lin_fast(c11.z));
+    }
+    return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
+}
+
+inline float sample_tex_alpha(
+    device const GpuTexDesc* tex_descs,
+    device const uchar4* texels,
+    uint tex_idx,
+    float2 uv
+) {
+    GpuTexDesc td = tex_descs[tex_idx];
+    if (td.width == 0u || td.height == 0u) return 1.0f;
+    float u = fract(uv.x);
+    float v = fract(uv.y);
+    float fx = u * float(td.width) - 0.5f;
+    float fy = v * float(td.height) - 0.5f;
+    int ix0 = int(floor(fx));
+    int iy0 = int(floor(fy));
+    float tx = fx - float(ix0);
+    float ty = fy - float(iy0);
+    int w = int(td.width);
+    int h = int(td.height);
+    uint x0 = uint(((ix0 % w) + w) % w);
+    uint x1 = (x0 + 1u) % td.width;
+    uint y0 = uint(((iy0 % h) + h) % h);
+    uint y1 = (y0 + 1u) % td.height;
+
+    float a00 = float(texels[td.offset + y0 * td.width + x0].w) * (1.0f / 255.0f);
+    float a10 = float(texels[td.offset + y0 * td.width + x1].w) * (1.0f / 255.0f);
+    float a01 = float(texels[td.offset + y1 * td.width + x0].w) * (1.0f / 255.0f);
+    float a11 = float(texels[td.offset + y1 * td.width + x1].w) * (1.0f / 255.0f);
+    return mix(mix(a00, a10, tx), mix(a01, a11, tx), ty);
+}
+
+inline float3 sample_hdri(
+    device const float4* hdri_pixels,
+    uint w, uint h,
+    float3 rd, float rot_rad, float strength
+) {
+    float phi = atan2(rd.y, rd.x) + rot_rad;
+    float u = fract(phi * 0.159154943f + 0.5f);
+    float v = clamp(acos(clamp(rd.z, -1.0f, 1.0f)) * 0.318309886f, 0.0f, 0.999999f);
+    float fx = u * float(w) - 0.5f;
+    float fy = v * float(h) - 0.5f;
+    int ix0 = int(floor(fx));
+    int iy0 = int(floor(fy));
+    float tx = fx - float(ix0);
+    float ty = fy - float(iy0);
+    int wi = int(w);
+    int hi = int(h);
+    uint x0 = uint(((ix0 % wi) + wi) % wi);
+    uint x1 = (x0 + 1u) % w;
+    uint y0 = uint(clamp(iy0, 0, hi - 1));
+    uint y1 = min(y0 + 1u, h - 1u);
+    float3 c00 = hdri_pixels[y0 * w + x0].xyz;
+    float3 c10 = hdri_pixels[y0 * w + x1].xyz;
+    float3 c01 = hdri_pixels[y1 * w + x0].xyz;
+    float3 c11 = hdri_pixels[y1 * w + x1].xyz;
+    return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty) * strength;
+}
+
+// Physically-inspired atmospheric sunset/daylight sky dome, OR real equirectangular HDRI sky map!
+inline float3 eval_sky_dome(
+    float3 rd, constant GpuParams& P, device const float4* hdri_pixels, bool include_disc
+) {
     if (P.sky_enabled == 0u) {
         return float3(P.world_col);
+    }
+    if (P.hdri_width > 0u && P.hdri_height > 0u) {
+        return sample_hdri(hdri_pixels, P.hdri_width, P.hdri_height, rd, P.hdri_rot_rad, P.hdri_strength);
     }
     float3 sun_dir = normalize(float3(P.sun_dir));
     float elev = clamp(rd.z, 0.0f, 1.0f);
@@ -261,6 +392,9 @@ inline float eval_hg_phase(float cos_theta, float g) {
 inline bool bvh_occluded(
     device const GpuBvhNode* nodes,
     device const GpuTri* tris,
+    device const GpuMat* mats,
+    device const GpuTexDesc* tex_descs,
+    device const uchar4* texels,
     float3 ro, float3 rd, float tmax
 );
 
@@ -268,6 +402,9 @@ inline bool bvh_occluded(
 inline void integrate_primary_volume(
     device const GpuBvhNode* nodes,
     device const GpuTri* tris,
+    device const GpuMat* mats,
+    device const GpuTexDesc* tex_descs,
+    device const uchar4* texels,
     float3 ro, float3 rd, float hit_t,
     constant GpuParams& P,
     thread uint& rng,
@@ -314,7 +451,7 @@ inline void integrate_primary_volume(
         float3 scatter = fog_col * (0.36f + 0.42f * clamp(0.5f + 0.5f * rd.z, 0.0f, 1.0f)
             + 0.42f * pow(max(mu, 0.0f), 3.0f));
         if (P.godrays > 1e-4f && P.sun_energy > 1e-4f) {
-            if (!bvh_occluded(nodes, tris, p, sun_dir, 320.0f)) {
+            if (!bvh_occluded(nodes, tris, mats, tex_descs, texels, p, sun_dir, 320.0f)) {
                 scatter += sun_col * (P.sun_energy * P.godrays * phase);
             }
         }
@@ -565,6 +702,9 @@ struct HitInfo {
 inline HitInfo bvh_intersect(
     device const GpuBvhNode* nodes,
     device const GpuTri* tris,
+    device const GpuMat* mats,
+    device const GpuTexDesc* tex_descs,
+    device const uchar4* texels,
     float3 ro, float3 rd, float tmax
 ) {
     HitInfo best;
@@ -590,6 +730,16 @@ inline HitInfo bvh_intersect(
             for (uint ti = node.left_or_first; ti < end; ++ti) {
                 float ht, hu, hv;
                 if (intersect_tri(ro, rd, tris[ti], best.t, ht, hu, hv)) {
+                    device const GpuMat& m = mats[tris[ti].mat_idx];
+                    if (m.alpha_cutoff > 1e-4f && m.base_tex != 0xFFFFFFFFu && tris[ti].has_uv != 0u) {
+                        float wb = 1.0f - hu - hv;
+                        float2 uv = float2(tris[ti].uv0_x, tris[ti].uv0_y) * wb
+                                  + float2(tris[ti].uv1_x, tris[ti].uv1_y) * hu
+                                  + float2(tris[ti].uv2) * hv;
+                        if (sample_tex_alpha(tex_descs, texels, m.base_tex, uv) < m.alpha_cutoff) {
+                            continue;
+                        }
+                    }
                     best.t = ht;
                     best.u = hu;
                     best.v = hv;
@@ -629,6 +779,9 @@ inline HitInfo bvh_intersect(
 inline bool bvh_occluded(
     device const GpuBvhNode* nodes,
     device const GpuTri* tris,
+    device const GpuMat* mats,
+    device const GpuTexDesc* tex_descs,
+    device const uchar4* texels,
     float3 ro, float3 rd, float tmax
 ) {
     float3 inv_d = float3(
@@ -645,7 +798,19 @@ inline bool bvh_occluded(
             uint end = node.left_or_first + node.count;
             for (uint ti = node.left_or_first; ti < end; ++ti) {
                 float ht, hu, hv;
-                if (intersect_tri(ro, rd, tris[ti], tmax, ht, hu, hv)) return true;
+                if (intersect_tri(ro, rd, tris[ti], tmax, ht, hu, hv)) {
+                    device const GpuMat& m = mats[tris[ti].mat_idx];
+                    if (m.alpha_cutoff > 1e-4f && m.base_tex != 0xFFFFFFFFu && tris[ti].has_uv != 0u) {
+                        float wb = 1.0f - hu - hv;
+                        float2 uv = float2(tris[ti].uv0_x, tris[ti].uv0_y) * wb
+                                  + float2(tris[ti].uv1_x, tris[ti].uv1_y) * hu
+                                  + float2(tris[ti].uv2) * hv;
+                        if (sample_tex_alpha(tex_descs, texels, m.base_tex, uv) < m.alpha_cutoff) {
+                            continue;
+                        }
+                    }
+                    return true;
+                }
             }
             if (sp == 0) break;
             cur = stack[--sp];
@@ -692,6 +857,9 @@ kernel void kernel_pathtrace(
     device float4* out_hdr               [[buffer(7)]],
     device float4* out_albedo            [[buffer(8)]],
     device float4* out_normal            [[buffer(9)]],
+    device const GpuTexDesc* tex_descs   [[buffer(10)]],
+    device const uchar4* texels          [[buffer(11)]],
+    device const float4* hdri_pixels     [[buffer(12)]],
     uint2 gid                            [[thread_position_in_grid]]
 ) {
     if (gid.x >= P.width || gid.y >= P.y_count) return;
@@ -738,7 +906,7 @@ kernel void kernel_pathtrace(
 
         if (P.mode == 1u) {
             // Clay AO Pass
-            HitInfo hit = bvh_intersect(nodes, tris, ro, rd, INFINITY);
+            HitInfo hit = bvh_intersect(nodes, tris, mats, tex_descs, texels, ro, rd, INFINITY);
             if (!hit.hit) {
                 sample_c = float3(0.055f, 0.060f, 0.070f);
                 sample_a = sample_c;
@@ -757,12 +925,12 @@ kernel void kernel_pathtrace(
                 for (int k = 0; k < 4; ++k) {
                     float3 ll = sample_cosine_hemisphere(rng_f(rng), rng_f(rng));
                     float3 ldir = normalize(t1 * ll.x + t2 * ll.y + n * ll.z);
-                    if (!bvh_occluded(nodes, tris, sro, ldir, P.ao_dist)) unocc += 1.0f;
+                    if (!bvh_occluded(nodes, tris, mats, tex_descs, texels, sro, ldir, P.ao_dist)) unocc += 1.0f;
                 }
                 float ao = unocc * 0.25f;
                 float3 key_dir = normalize(float3(-0.55f, -0.60f, 0.58f));
                 float3 rim_dir = normalize(float3(0.65f, 0.52f, 0.55f));
-                float kv = bvh_occluded(nodes, tris, sro, key_dir, P.ao_dist * 8.0f) ? 0.25f : 1.0f;
+                float kv = bvh_occluded(nodes, tris, mats, tex_descs, texels, sro, key_dir, P.ao_dist * 8.0f) ? 0.25f : 1.0f;
                 float diff = max(dot(n, key_dir), 0.0f) * 0.85f * kv
                     + max(dot(n, rim_dir), 0.0f) * 0.32f
                     + (0.35f + 0.25f * clamp(n.z, -1.0f, 1.0f));
@@ -776,7 +944,7 @@ kernel void kernel_pathtrace(
             // Reflective CAD Wireframe Pass
             float weight = 1.0f;
             for (uint b = 0u; b < 2u; ++b) {
-                HitInfo hit = bvh_intersect(nodes, tris, ro, rd, INFINITY);
+                HitInfo hit = bvh_intersect(nodes, tris, mats, tex_descs, texels, ro, rd, INFINITY);
                 if (!hit.hit) {
                     sample_c += float3(0.008f, 0.013f, 0.024f) * weight;
                     break;
@@ -830,7 +998,7 @@ kernel void kernel_pathtrace(
 
             for (uint bounce = 0u; bounce < P.max_bounces; ++bounce) {
                 bool is_primary = (bounce == 0u);
-                HitInfo hit = bvh_intersect(nodes, tris, ro, rd, INFINITY);
+                HitInfo hit = bvh_intersect(nodes, tris, mats, tex_descs, texels, ro, rd, INFINITY);
                 float best_t = hit.hit ? hit.t : INFINITY;
 
                 // Test ray against physical area softboxes
@@ -861,7 +1029,12 @@ kernel void kernel_pathtrace(
                     break;
                 }
                 if (!hit.hit) {
-                    float3 env = eval_sky_dome(rd, P, is_primary || last_spec);
+                    float3 env = eval_sky_dome(rd, P, hdri_pixels, is_primary || last_spec);
+                    // Clamp indirect diffuse HDRI sun fireflies (just like Cycles Clamp Indirect!)
+                    if (!is_primary && !last_spec) {
+                        float ep = max(max(env.x, env.y), env.z);
+                        if (ep > 4.0f) env *= (4.0f / ep);
+                    }
                     sample_c += throughput * env;
                     break;
                 }
@@ -896,6 +1069,56 @@ kernel void kernel_pathtrace(
                 float ior = clamp(mat.ior, 1.01f, 3.0f);
                 float3 proc_emit = float3(0.0f);
 
+                // Full glTF 2.0 PBR Texture Sampling (BaseColor, Metallic-Roughness, AO, Tangent Normal, Emissive)
+                float2 uv = float2(0.0f);
+                if (tri.has_uv != 0u) {
+                    float2 uv0 = float2(tri.uv0_x, tri.uv0_y);
+                    float2 uv1 = float2(tri.uv1_x, tri.uv1_y);
+                    float2 uv2 = float2(tri.uv2);
+                    uv = uv0 * wb + uv1 * hit.u + uv2 * hit.v;
+                    if (mat.base_tex != 0xFFFFFFFFu) {
+                        float4 tc = sample_tex2d(tex_descs, texels, mat.base_tex, uv);
+                        base *= tc.xyz;
+                    }
+                    if (mat.mr_tex != 0xFFFFFFFFu) {
+                        float4 mr = sample_tex2d(tex_descs, texels, mat.mr_tex, uv);
+                        rough = clamp(rough * mr.y, 0.012f, 1.0f);
+                        metallic = clamp(metallic * mr.z, 0.0f, 1.0f);
+                    }
+                    if (mat.occ_tex != 0xFFFFFFFFu) {
+                        float ao = sample_tex2d(tex_descs, texels, mat.occ_tex, uv).x;
+                        base *= mix(1.0f, ao, clamp(mat.occ_strength * 0.72f, 0.0f, 1.0f));
+                    }
+                    if (mat.norm_tex != 0xFFFFFFFFu) {
+                        float2 d1 = uv1 - uv0;
+                        float2 d2 = uv2 - uv0;
+                        float det = d1.x * d2.y - d1.y * d2.x;
+                        if (abs(det) > 1e-10f) {
+                            float inv_det = 1.0f / det;
+                            float3 e1 = float3(tri.e1);
+                            float3 e2 = float3(tri.e2);
+                            float3 t_raw = (e1 * d2.y - e2 * d1.y) * inv_det;
+                            float3 b_raw = (e2 * d1.x - e1 * d2.x) * inv_det;
+                            float3 t_orth = t_raw - n * dot(n, t_raw);
+                            float t_len2 = dot(t_orth, t_orth);
+                            if (t_len2 > 1e-10f) {
+                                float3 T = t_orth * rsqrt(t_len2);
+                                // glTF top-left UV (+v down) + OpenGL nor_gl (+Y up) => B_up aligns with -b_raw
+                                float3 B = cross(n, T);
+                                if (dot(B, -b_raw) < 0.0f) B = -B;
+                                float3 nm = sample_tex2d(tex_descs, texels, mat.norm_tex, uv).xyz * 2.0f - 1.0f;
+                                nm.xy *= mat.normal_scale;
+                                float3 perturbed = normalize(T * nm.x + B * nm.y + n * max(nm.z, 0.05f));
+                                float ndg = dot(perturbed, gn);
+                                if (ndg < 0.02f) {
+                                    perturbed = normalize(perturbed + gn * (0.04f - ndg));
+                                }
+                                n = perturbed;
+                            }
+                        }
+                    }
+                }
+
                 if (mat.shader_id != 0u) {
                     apply_procedural_shader(
                         mat.shader_id, mat.shader_scale, hp, hit.t, P.time_sec, P.fog_base_z,
@@ -914,6 +1137,9 @@ kernel void kernel_pathtrace(
 
                 if (mat.emission_strength > 1e-4f) {
                     float3 em_c = float3(mat.emission) * mat.emission_strength;
+                    if (mat.em_tex != 0xFFFFFFFFu && tri.has_uv != 0u) {
+                        em_c *= sample_tex2d(tex_descs, texels, mat.em_tex, uv).xyz;
+                    }
                     if (!is_primary) {
                         // Pro indirect-bounce firefly clamp (like Cycles Clamp Indirect) kills specular salt-pepper noise!
                         float em_peak = max(max(em_c.x, em_c.y), em_c.z);
@@ -939,7 +1165,7 @@ kernel void kernel_pathtrace(
                     float3 sun_li = float3(P.sun_color) * P.sun_energy;
                     float ndl = dot(n, ldir);
                     if (ndl > 1e-4f) {
-                        if (!bvh_occluded(nodes, tris, sro, ldir, 420.0f)) {
+                        if (!bvh_occluded(nodes, tris, mats, tex_descs, texels, sro, ldir, 420.0f)) {
                             float3 brdf = eval_brdf(n, v, ldir, base, metallic, rough, coat, coat_rough, ior);
                             sample_c += throughput * brdf * sun_li * ndl;
                         }
@@ -947,7 +1173,7 @@ kernel void kernel_pathtrace(
                         // Backlit translucent leaves / paper glowing warmly when sunlit from behind!
                         float back_ndl = max(-ndl, 0.0f);
                         float3 back_ro = hp + ldir * 1.5e-3f;
-                        if (back_ndl > 1e-4f && !bvh_occluded(nodes, tris, back_ro, ldir, 420.0f)) {
+                        if (back_ndl > 1e-4f && !bvh_occluded(nodes, tris, mats, tex_descs, texels, back_ro, ldir, 420.0f)) {
                             float3 sss_tint = base * float3(1.22f, 0.78f, 0.34f);
                             sample_c += throughput * sss_tint * sun_li * (mat.subsurface * 0.44f * back_ndl);
                         }
@@ -967,7 +1193,7 @@ kernel void kernel_pathtrace(
                         float3 ldir = to_l / max(dist, 1e-6f);
                         float cos_l = max(-dot(ldir, float3(ac.normal)), 0.0f);
                         float ndl = dot(n, ldir);
-                        if (ndl > 1e-4f && cos_l > 1e-4f && !bvh_occluded(nodes, tris, sro, ldir, dist - 3e-4f)) {
+                        if (ndl > 1e-4f && cos_l > 1e-4f && !bvh_occluded(nodes, tris, mats, tex_descs, texels, sro, ldir, dist - 3e-4f)) {
                             float3 le = eval_area_emission(ac, su, sv);
                             float3 brdf = eval_brdf(n, v, ldir, base, metallic, rough, coat, coat_rough, ior);
                             float geom = min(ndl * cos_l * ac.area / max(d2, 1e-4f), 12.0f);
@@ -992,7 +1218,7 @@ kernel void kernel_pathtrace(
                     float cos_ang = max(-dot(ldir, float3(sp.dir)), 0.0f);
                     if (cos_ang > sp.cos_outer) {
                         float ndl = dot(n, ldir);
-                        if (ndl > 1e-4f && !bvh_occluded(nodes, tris, sro, ldir, dist - 3e-4f)) {
+                        if (ndl > 1e-4f && !bvh_occluded(nodes, tris, mats, tex_descs, texels, sro, ldir, dist - 3e-4f)) {
                             float ts = clamp((cos_ang - sp.cos_outer) / max(sp.cos_inner - sp.cos_outer, 1e-5f), 0.0f, 1.0f);
                             float sf2 = ts * ts * (3.0f - 2.0f * ts);
                             float3 brdf = eval_brdf(n, v, ldir, base, metallic, rough, coat, coat_rough, ior);
@@ -1022,7 +1248,7 @@ kernel void kernel_pathtrace(
                     float3 ldir = to_l / max(dist, 1e-6f);
                     float ndl = dot(n, ldir);
                     if (ndl > 1e-4f) {
-                        if (!bvh_occluded(nodes, tris, sro, ldir, dist - 3e-4f)) {
+                        if (!bvh_occluded(nodes, tris, mats, tex_descs, texels, sro, ldir, dist - 3e-4f)) {
                             float3 brdf = eval_brdf(n, v, ldir, base, metallic, rough, coat, coat_rough, ior);
                             float3 li = float3(pt.color) * (pt.energy / (12.5663706f * max(d2, 1e-4f)));
                             float3 contrib = throughput * brdf * li * ndl;
@@ -1035,7 +1261,7 @@ kernel void kernel_pathtrace(
                     } else if (mat.subsurface > 1e-4f && dist < 24.0f) {
                         float back_ndl = max(-ndl, 0.0f);
                         float3 back_ro = hp + ldir * 1.5e-3f;
-                        if (back_ndl > 1e-4f && !bvh_occluded(nodes, tris, back_ro, ldir, dist - 2e-3f)) {
+                        if (back_ndl > 1e-4f && !bvh_occluded(nodes, tris, mats, tex_descs, texels, back_ro, ldir, dist - 2e-3f)) {
                             float3 li = float3(pt.color) * (pt.energy / (12.5663706f * max(d2, 1e-4f)));
                             sample_c += throughput * base * li * (mat.subsurface * 0.36f * back_ndl);
                         }
@@ -1127,7 +1353,7 @@ kernel void kernel_pathtrace(
             if (P.sky_enabled != 0u && P.fog_density > 1e-6f) {
                 float vol_tr;
                 float3 vol_rad;
-                integrate_primary_volume(nodes, tris, pri_ro, pri_rd, primary_hit_t, P, rng, vol_tr, vol_rad);
+                integrate_primary_volume(nodes, tris, mats, tex_descs, texels, pri_ro, pri_rd, primary_hit_t, P, rng, vol_tr, vol_rad);
                 sample_c = sample_c * vol_tr + vol_rad;
             }
             float peak = max(max(sample_c.x, sample_c.y), sample_c.z);

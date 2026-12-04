@@ -242,6 +242,19 @@ pub struct SkyConfig {
     pub godrays: f32,
     /// Henyey-Greenstein phase anisotropy [-0.95..0.95] (0.72 = crisp forward shafts).
     pub godray_g: f32,
+    /// Optional Radiance `.hdr` equirectangular sky environment map path (IBL lighting & reflections!).
+    #[serde(default)]
+    pub hdri_path: Option<String>,
+    /// Azimuth rotation of HDRI environment map in degrees.
+    #[serde(default)]
+    pub hdri_rot_deg: f32,
+    /// Exposure/radiance multiplier for HDRI environment map (default 1.0).
+    #[serde(default = "default_hdri_strength")]
+    pub hdri_strength: f32,
+}
+
+fn default_hdri_strength() -> f32 {
+    1.0
 }
 
 impl Default for SkyConfig {
@@ -262,6 +275,9 @@ impl Default for SkyConfig {
             fog_color: [0.46, 0.31, 0.22],
             godrays: 0.0,
             godray_g: 0.74,
+            hdri_path: None,
+            hdri_rot_deg: 0.0,
+            hdri_strength: 1.0,
         }
     }
 }

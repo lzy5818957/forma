@@ -2,9 +2,11 @@
 //! persistent topological lineage, and semantic face tags.
 
 use crate::math::{Aabb, Vec3};
+use crate::texture::Texture2D;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 pub type LineageId = u64;
 
@@ -17,6 +19,14 @@ fn default_ior() -> f32 {
 }
 
 fn default_shader_scale() -> f32 {
+    1.0
+}
+
+fn default_normal_scale() -> f32 {
+    1.0
+}
+
+fn default_occlusion_strength() -> f32 {
     1.0
 }
 
@@ -55,6 +65,28 @@ pub struct Material {
     pub shader: u32,
     #[serde(default = "default_shader_scale")]
     pub shader_scale: f32,
+    /// Optional index into `PolyMesh::textures` for sRGB BaseColor + Alpha texture.
+    #[serde(default)]
+    pub base_color_tex: Option<u32>,
+    /// Optional index into `PolyMesh::textures` for linear tangent-space OpenGL normal map.
+    #[serde(default)]
+    pub normal_tex: Option<u32>,
+    /// Optional index into `PolyMesh::textures` for linear glTF Metallic(B)/Roughness(G) map.
+    #[serde(default)]
+    pub metallic_roughness_tex: Option<u32>,
+    /// Optional index into `PolyMesh::textures` for sRGB Emissive texture.
+    #[serde(default)]
+    pub emissive_tex: Option<u32>,
+    /// Optional index into `PolyMesh::textures` for linear Ambient Occlusion (R) texture.
+    #[serde(default)]
+    pub occlusion_tex: Option<u32>,
+    #[serde(default = "default_normal_scale")]
+    pub normal_scale: f32,
+    /// Alpha cutout threshold (`> 0.0` enables glTF `MASK` transparency, e.g. 0.5 for foliage).
+    #[serde(default)]
+    pub alpha_cutoff: f32,
+    #[serde(default = "default_occlusion_strength")]
+    pub occlusion_strength: f32,
 }
 
 impl Material {
@@ -91,6 +123,14 @@ impl Default for Material {
             subsurface: 0.0,
             shader: SHADER_STANDARD,
             shader_scale: 1.0,
+            base_color_tex: None,
+            normal_tex: None,
+            metallic_roughness_tex: None,
+            emissive_tex: None,
+            occlusion_tex: None,
+            normal_scale: 1.0,
+            alpha_cutoff: 0.0,
+            occlusion_strength: 1.0,
         }
     }
 }
@@ -160,6 +200,12 @@ pub struct PolyMesh {
     pub faces: Vec<Face>,
     #[serde(default)]
     pub materials: Vec<Material>,
+    /// Decoded 2D PBR textures referenced by `Material::*_tex` indices (Arc-shared across instances!).
+    #[serde(skip)]
+    pub textures: Vec<Arc<Texture2D>>,
+    /// Optional per-vertex normals imported directly from glTF `NORMAL` (length == `verts.len()` when active).
+    #[serde(skip)]
+    pub vert_normals: Vec<Vec3>,
     #[serde(default)]
     pub smooth_angle_deg: Option<f64>,
     #[serde(default)]
@@ -179,6 +225,8 @@ impl PolyMesh {
             verts: Vec::new(),
             faces: Vec::new(),
             materials: Vec::new(),
+            textures: Vec::new(),
+            vert_normals: Vec::new(),
             smooth_angle_deg: None,
             weighted_normals: false,
             next_lineage: 1,
@@ -570,6 +618,8 @@ impl PolyMesh {
         let mut out = PolyMesh::new();
         out.verts = self.verts.clone();
         out.materials = self.materials.clone();
+        out.textures = self.textures.clone();
+        out.vert_normals = self.vert_normals.clone();
         out.smooth_angle_deg = self.smooth_angle_deg;
         out.weighted_normals = self.weighted_normals;
         out.next_lineage = self.next_lineage;
@@ -608,6 +658,17 @@ impl PolyMesh {
             v.y *= s.y;
             v.z *= s.z;
         }
+        if self.vert_normals.len() == self.verts.len() {
+            let ix = if s.x.abs() > 1e-12 { 1.0 / s.x } else { 1.0 };
+            let iy = if s.y.abs() > 1e-12 { 1.0 / s.y } else { 1.0 };
+            let iz = if s.z.abs() > 1e-12 { 1.0 / s.z } else { 1.0 };
+            for n in &mut self.vert_normals {
+                let nn = Vec3::new(n.x * ix, n.y * iy, n.z * iz);
+                if nn.len_sq() > 1e-18 {
+                    *n = nn.normalized();
+                }
+            }
+        }
         // Flip winding if odd number of negative scale axes
         if s.x * s.y * s.z < 0.0 {
             self.flip_winding();
@@ -619,6 +680,11 @@ impl PolyMesh {
         for v in &mut self.verts {
             *v = v.mul_mat3(&m);
         }
+        if self.vert_normals.len() == self.verts.len() {
+            for n in &mut self.vert_normals {
+                *n = n.mul_mat3(&m).normalized();
+            }
+        }
     }
 
     pub fn flip_winding(&mut self) {
@@ -626,6 +692,11 @@ impl PolyMesh {
             f.verts.reverse();
             if f.uvs.len() == f.verts.len() {
                 f.uvs.reverse();
+            }
+        }
+        if self.vert_normals.len() == self.verts.len() {
+            for n in &mut self.vert_normals {
+                *n = Vec3::new(-n.x, -n.y, -n.z);
             }
         }
     }
@@ -748,15 +819,21 @@ impl PolyMesh {
                 }
             }
         }
+        let has_vn = self.vert_normals.len() == self.verts.len();
         let mut remap = vec![usize::MAX; self.verts.len()];
         let mut new_verts = Vec::with_capacity(self.verts.len());
+        let mut new_vn = if has_vn { Vec::with_capacity(self.verts.len()) } else { Vec::new() };
         for (i, &u) in used.iter().enumerate() {
             if u {
                 remap[i] = new_verts.len();
                 new_verts.push(self.verts[i]);
+                if has_vn {
+                    new_vn.push(self.vert_normals[i]);
+                }
             }
         }
         self.verts = new_verts;
+        self.vert_normals = new_vn;
         for f in &mut self.faces {
             for vi in &mut f.verts {
                 *vi = remap[*vi];
@@ -764,10 +841,35 @@ impl PolyMesh {
         }
     }
 
-    /// Merge another mesh's geometry and materials into self (disjoint append, no boolean).
+    /// Merge another mesh's geometry, normals, textures, and materials into self (disjoint append, no boolean).
     pub fn append_mesh(&mut self, other: &PolyMesh) {
         let offset = self.verts.len();
+        let self_has_vn = self.vert_normals.len() == self.verts.len() && !self.verts.is_empty();
+        let other_has_vn = other.vert_normals.len() == other.verts.len() && !other.verts.is_empty();
+        if self_has_vn && other_has_vn {
+            self.vert_normals.extend_from_slice(&other.vert_normals);
+        } else if self.verts.is_empty() && other_has_vn {
+            self.vert_normals.extend_from_slice(&other.vert_normals);
+        } else {
+            self.vert_normals.clear();
+        }
         self.verts.extend_from_slice(&other.verts);
+
+        // Append textures with Arc pointer deduplication
+        let mut tex_remap: Vec<u32> = Vec::with_capacity(other.textures.len());
+        for t in &other.textures {
+            if let Some(pos) = self.textures.iter().position(|existing| Arc::ptr_eq(existing, t)) {
+                tex_remap.push(pos as u32);
+            } else {
+                let idx = self.textures.len() as u32;
+                self.textures.push(Arc::clone(t));
+                tex_remap.push(idx);
+            }
+        }
+        let remap_tex = |slot: Option<u32>| -> Option<u32> {
+            slot.and_then(|i| tex_remap.get(i as usize).copied())
+        };
+
         let default_other_mat = if other.materials.is_empty() && !self.materials.is_empty() && !other.faces.is_empty() {
             Some(self.add_material(Material::default()))
         } else {
@@ -779,7 +881,19 @@ impl PolyMesh {
             if self.materials.is_empty() && !self.faces.is_empty() {
                 self.materials.push(Material::default());
             }
-            other.materials.iter().map(|m| self.add_material(m.clone())).collect()
+            other
+                .materials
+                .iter()
+                .map(|m| {
+                    let mut mc = m.clone();
+                    mc.base_color_tex = remap_tex(mc.base_color_tex);
+                    mc.normal_tex = remap_tex(mc.normal_tex);
+                    mc.metallic_roughness_tex = remap_tex(mc.metallic_roughness_tex);
+                    mc.emissive_tex = remap_tex(mc.emissive_tex);
+                    mc.occlusion_tex = remap_tex(mc.occlusion_tex);
+                    self.add_material(mc)
+                })
+                .collect()
         };
         for f in &other.faces {
             let mut nf = f.clone();

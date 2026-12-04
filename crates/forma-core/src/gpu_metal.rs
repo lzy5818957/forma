@@ -20,6 +20,19 @@ pub struct MTLSize {
     pub depth: usize,
 }
 
+pub const NO_TEX: u32 = u32::MAX;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GpuTexDesc {
+    /// Pixel offset into flat RGBA8 `texels` buffer (`uchar4` index).
+    pub offset: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Bit 0: `is_srgb` (1 = sRGB color map, 0 = linear data map).
+    pub flags: u32,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct GpuBvhNode {
@@ -39,13 +52,16 @@ pub struct GpuTri {
     pub e2: [f32; 3],
     pub is_stage: u32,
     pub n0: [f32; 3],
-    pub _p0: f32,
+    pub uv0_x: f32,
     pub n1: [f32; 3],
-    pub _p1: f32,
+    pub uv0_y: f32,
     pub n2: [f32; 3],
-    pub _p2: f32,
+    pub uv1_x: f32,
     pub gn: [f32; 3],
-    pub _p3: f32,
+    pub uv1_y: f32,
+    pub uv2: [f32; 2],
+    pub has_uv: u32,
+    pub _pad: u32,
 }
 
 #[repr(C)]
@@ -64,8 +80,16 @@ pub struct GpuMat {
     pub subsurface: f32,
     pub shader_id: u32,
     pub shader_scale: f32,
-    pub _pad0: f32,
-    pub _pad1: f32,
+    pub normal_scale: f32,
+    pub alpha_cutoff: f32,
+    pub base_tex: u32,
+    pub norm_tex: u32,
+    pub mr_tex: u32,
+    pub em_tex: u32,
+    pub occ_tex: u32,
+    pub occ_strength: f32,
+    pub _pad0: u32,
+    pub _pad1: u32,
 }
 
 #[repr(C)]
@@ -149,6 +173,11 @@ pub struct GpuParams {
     pub godray_g: f32,
     pub time_sec: f32,
     pub sky_enabled: u32,
+    // Equirectangular HDRI sky environment map (hdri_width > 0 enables HDRI sampling)
+    pub hdri_width: u32,
+    pub hdri_height: u32,
+    pub hdri_rot_rad: f32,
+    pub hdri_strength: f32,
 }
 
 #[repr(C)]
@@ -689,6 +718,9 @@ pub fn trace_metal_band_f4(
     areas: &[GpuAreaLight],
     spots: &[GpuSpotLight],
     points: &[GpuPointLight],
+    tex_descs: &[GpuTexDesc],
+    texels: &[[u8; 4]],
+    hdri_pixels: &[[f32; 4]],
     base_params: GpuParams,
 ) -> Result<(Vec<[f32; 4]>, Vec<[f32; 4]>, Vec<[f32; 4]>), String> {
     let eng = METAL_ENGINE
@@ -702,7 +734,19 @@ pub fn trace_metal_band_f4(
     }
     let n_devs = eng.devices.len();
     if n_devs == 1 {
-        return dispatch_trace_band(&eng.devices[0], nodes, tris, mats, areas, spots, points, base_params);
+        return dispatch_trace_band(
+            &eng.devices[0],
+            nodes,
+            tris,
+            mats,
+            areas,
+            spots,
+            points,
+            tex_descs,
+            texels,
+            hdri_pixels,
+            base_params,
+        );
     }
     let total_px = w * total_rows;
     let mut hdr_all = vec![[0.0f32; 4]; total_px];
@@ -722,7 +766,7 @@ pub fn trace_metal_band_f4(
                 p.y_offset = base_params.y_offset + local_y as u32;
                 p.y_count = y_count as u32;
                 handles.push(scope.spawn(move || {
-                    dispatch_trace_band(ctx, nodes, tris, mats, areas, spots, points, p)
+                    dispatch_trace_band(ctx, nodes, tris, mats, areas, spots, points, tex_descs, texels, hdri_pixels, p)
                         .map(|(hc, ac, nc)| (local_y, y_count, hc, ac, nc))
                 }));
             }
@@ -802,6 +846,9 @@ pub fn render_metal_gpu_rgb(
     areas: &[GpuAreaLight],
     spots: &[GpuSpotLight],
     points: &[GpuPointLight],
+    tex_descs: &[GpuTexDesc],
+    texels: &[[u8; 4]],
+    hdri_pixels: &[[f32; 4]],
     base_params: GpuParams,
     post: &crate::studio::PostConfig,
     fade: f32,
@@ -826,6 +873,9 @@ pub fn render_metal_gpu_rgb(
             areas,
             spots,
             points,
+            tex_descs,
+            texels,
+            hdri_pixels,
             base_params,
             post,
             fade,
@@ -854,7 +904,7 @@ pub fn render_metal_gpu_rgb(
                 p.y_offset = y_start as u32;
                 p.y_count = y_count as u32;
                 handles.push(scope.spawn(move || {
-                    dispatch_trace_band(ctx, nodes, tris, mats, areas, spots, points, p)
+                    dispatch_trace_band(ctx, nodes, tris, mats, areas, spots, points, tex_descs, texels, hdri_pixels, p)
                         .map(|(hc, ac, nc)| (y_start, y_count, hc, ac, nc))
                 }));
             }
@@ -911,6 +961,9 @@ fn dispatch_single_gpu_full(
     areas: &[GpuAreaLight],
     spots: &[GpuSpotLight],
     points: &[GpuPointLight],
+    tex_descs: &[GpuTexDesc],
+    texels: &[[u8; 4]],
+    hdri_pixels: &[[f32; 4]],
     params: GpuParams,
     post: &crate::studio::PostConfig,
     fade: f32,
@@ -929,6 +982,9 @@ fn dispatch_single_gpu_full(
             let b_areas = new_buffer_bytes(dev, areas)?;
             let b_spots = new_buffer_bytes(dev, spots)?;
             let b_points = new_buffer_bytes(dev, points)?;
+            let b_tex_descs = new_buffer_bytes(dev, tex_descs)?;
+            let b_texels = new_buffer_bytes(dev, texels)?;
+            let b_hdri = new_buffer_bytes(dev, hdri_pixels)?;
             let b_hdr = new_buffer_empty(dev, out_bytes)?;
             let b_alb = new_buffer_empty(dev, out_bytes)?;
             let b_nrm = new_buffer_empty(dev, out_bytes)?;
@@ -951,6 +1007,9 @@ fn dispatch_single_gpu_full(
             set_buffer(enc, b_hdr, 0, 7);
             set_buffer(enc, b_alb, 0, 8);
             set_buffer(enc, b_nrm, 0, 9);
+            set_buffer(enc, b_tex_descs, 0, 10);
+            set_buffer(enc, b_texels, 0, 11);
+            set_buffer(enc, b_hdri, 0, 12);
             let grid = MTLSize { width: w, height: h, depth: 1 };
             dispatch_threads(enc, grid, safe_tg(ctx.pso_trace, 8, 8));
             msg0_void(enc, "endEncoding");
@@ -973,7 +1032,7 @@ fn dispatch_single_gpu_full(
                 Ok(std::slice::from_raw_parts(p_rgb, w * h * 3).to_vec())
             };
 
-            for b in [b_nodes, b_tris, b_mats, b_areas, b_spots, b_points, b_hdr, b_alb, b_nrm] {
+            for b in [b_nodes, b_tris, b_mats, b_areas, b_spots, b_points, b_tex_descs, b_texels, b_hdri, b_hdr, b_alb, b_nrm] {
                 if !b.is_null() {
                     msg0_void(b, "release");
                 }
@@ -999,6 +1058,9 @@ fn dispatch_trace_band(
     areas: &[GpuAreaLight],
     spots: &[GpuSpotLight],
     points: &[GpuPointLight],
+    tex_descs: &[GpuTexDesc],
+    texels: &[[u8; 4]],
+    hdri_pixels: &[[f32; 4]],
     params: GpuParams,
 ) -> Result<(Vec<[f32; 4]>, Vec<[f32; 4]>, Vec<[f32; 4]>), String> {
     unsafe {
@@ -1014,6 +1076,9 @@ fn dispatch_trace_band(
             let b_areas = new_buffer_bytes(dev, areas)?;
             let b_spots = new_buffer_bytes(dev, spots)?;
             let b_points = new_buffer_bytes(dev, points)?;
+            let b_tex_descs = new_buffer_bytes(dev, tex_descs)?;
+            let b_texels = new_buffer_bytes(dev, texels)?;
+            let b_hdri = new_buffer_bytes(dev, hdri_pixels)?;
             let b_hdr = new_buffer_empty(dev, out_bytes)?;
             let b_alb = new_buffer_empty(dev, out_bytes)?;
             let b_nrm = new_buffer_empty(dev, out_bytes)?;
@@ -1035,6 +1100,9 @@ fn dispatch_trace_band(
             set_buffer(enc, b_hdr, 0, 7);
             set_buffer(enc, b_alb, 0, 8);
             set_buffer(enc, b_nrm, 0, 9);
+            set_buffer(enc, b_tex_descs, 0, 10);
+            set_buffer(enc, b_texels, 0, 11);
+            set_buffer(enc, b_hdri, 0, 12);
             let grid = MTLSize {
                 width: params.width as usize,
                 height: params.y_count as usize,
@@ -1060,7 +1128,7 @@ fn dispatch_trace_band(
                 ))
             };
 
-            for b in [b_nodes, b_tris, b_mats, b_areas, b_spots, b_points, b_hdr, b_alb, b_nrm] {
+            for b in [b_nodes, b_tris, b_mats, b_areas, b_spots, b_points, b_tex_descs, b_texels, b_hdri, b_hdr, b_alb, b_nrm] {
                 if !b.is_null() {
                     msg0_void(b, "release");
                 }

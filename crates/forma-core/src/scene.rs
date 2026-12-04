@@ -100,7 +100,7 @@ impl Scene {
             unit: Unit::default(),
             strict_manifold: false,
             allow_fs_import: true,
-            max_faces_per_part: 200_000,
+            max_faces_per_part: 2_000_000,
             max_statements: 4_096,
             assets: BTreeMap::new(),
             query_notes: Vec::new(),
@@ -535,8 +535,9 @@ impl Scene {
                 self.max_faces_per_part
             )));
         }
-        if !self.strict_manifold && mesh.faces.len() > 2500 {
-            // Fast path for dense organic/nature meshes when strict CAD manifold auditing is disabled!
+        if (!self.strict_manifold && mesh.faces.len() > 2500) || !mesh.textures.is_empty() {
+            // Fast path for dense organic/nature meshes & textured photogrammetry glTF/GLB assets
+            // (textured UV-seam meshes are visual assets, not watertight B-Rep CAD solids!).
             let inv = MeshInvariants::fast_summary(&mesh);
             self.parts.insert(name.clone(), Arc::new(mesh));
             self.last_modified = Some(name);

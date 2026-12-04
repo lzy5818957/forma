@@ -481,6 +481,7 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
             "zenith", "horizon", "haze", "clouds",
             "fog_density", "fog_height", "fog_base_z", "fog_color",
             "godrays", "godray_g", "time",
+            "hdri", "hdri_rot", "hdri_strength",
         ],
         "light_area" => &["pos", "at", "target", "width", "w", "height", "h", "size", "color", "strength", "energy", "gradient", "visible"],
         "light_spot" => &["pos", "at", "target", "color", "energy", "strength", "angle", "blend", "radius"],
@@ -1390,6 +1391,12 @@ impl<'a> Parser<'a> {
                 }
                 if let Some(v) = kw.get("godrays") { s.godrays = v.as_num(&ctx)?.max(0.0) as f32; }
                 if let Some(v) = kw.get("godray_g") { s.godray_g = v.as_num(&ctx)?.clamp(-0.92, 0.92) as f32; }
+                if let Some(v) = kw.get("hdri") {
+                    let hp = v.as_str(&ctx)?.trim();
+                    s.hdri_path = if hp.is_empty() { None } else { Some(hp.to_string()) };
+                }
+                if let Some(v) = kw.get("hdri_rot") { s.hdri_rot_deg = v.as_num(&ctx)? as f32; }
+                if let Some(v) = kw.get("hdri_strength") { s.hdri_strength = v.as_num(&ctx)?.max(0.0) as f32; }
                 if let Some(v) = kw.get("time") { self.scene.studio.time_sec = v.as_num(&ctx)? as f32; }
                 return Ok(Val::Bool(true));
             }
@@ -2337,6 +2344,7 @@ impl<'a> Parser<'a> {
                     subsurface: subsurface.clamp(0.0, 2.0),
                     shader,
                     shader_scale: shader_scale.clamp(0.02, 50.0),
+                    ..Default::default()
                 };
                 mesh.assign_material(mat, tag_filter);
                 Ok(mesh)
