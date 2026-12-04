@@ -302,6 +302,7 @@ struct MetalDeviceCtx {
     queue: Id,
     pso_trace: Id,
     pso_denoise: Id,
+    pso_extract_streaks: Id,
     pso_extract: Id,
     pso_streak: Id,
     pso_bloom: Id,
@@ -397,6 +398,7 @@ fn init_metal_engine() -> Result<MetalEngine, String> {
 
                 let pso_trace = make_pso(dev, lib, "kernel_pathtrace", &name)?;
                 let pso_denoise = make_pso(dev, lib, "kernel_atrous_denoise", &name)?;
+                let pso_extract_streaks = make_pso(dev, lib, "kernel_postfx_extract_streaks", &name)?;
                 let pso_extract = make_pso(dev, lib, "kernel_postfx_extract", &name)?;
                 let pso_streak = make_pso(dev, lib, "kernel_kawase_streak", &name)?;
                 let pso_bloom = make_pso(dev, lib, "kernel_bloom_sep", &name)?;
@@ -414,6 +416,7 @@ fn init_metal_engine() -> Result<MetalEngine, String> {
                     queue,
                     pso_trace,
                     pso_denoise,
+                    pso_extract_streaks,
                     pso_extract,
                     pso_streak,
                     pso_bloom,
@@ -457,14 +460,14 @@ unsafe fn encode_gpu_postfx_pipeline(
     let mut temp_bufs: Vec<Id> = Vec::new();
     let grid_full = MTLSize { width: w, height: h, depth: 1 };
 
-    // 1. Optional 4-pass Joint-Bilateral A-Trous Denoise on GPU
+    // 1. Optional 3-pass Mirror-Preserving Joint-Bilateral A-Trous Denoise on GPU
     let mut active_hdr = b_hdr_in;
     if post.denoise {
         let hdr_bytes = w * h * std::mem::size_of::<[f32; 4]>();
         let b_hdr_b = new_buffer_empty(dev, hdr_bytes)?;
         temp_bufs.push(b_hdr_b);
         let tg_dn = safe_tg(ctx.pso_denoise, 16, 16);
-        let steps = [1i32, 2, 4, 8];
+        let steps = [1i32, 2, 4];
         let mut src_b = b_hdr_in;
         let mut dst_b = b_hdr_b;
         for (iter, &step) in steps.iter().enumerate() {
@@ -474,7 +477,7 @@ unsafe fn encode_gpu_postfx_pipeline(
                 width: w as u32,
                 height: h as u32,
                 step,
-                c_phi: 0.55 / (1.0 + iter as f32 * 0.55),
+                c_phi: 0.20 / (1.0 + iter as f32 * 0.65),
             };
             set_buffer(enc, src_b, 0, 0);
             set_buffer(enc, b_alb, 0, 1);
@@ -488,7 +491,8 @@ unsafe fn encode_gpu_postfx_pipeline(
         active_hdr = src_b;
     }
 
-    // 2. Half-res optical glare & bloom buffers
+    // 2. Full-res needle-sharp Kawase Starlight Glare + Half-res Soft-Knee Crisp Bloom
+    let full_bytes = w * h * std::mem::size_of::<[f32; 4]>();
     let dw = (w / 2).max(1);
     let dh = (h / 2).max(1);
     let half_bytes = dw * dh * std::mem::size_of::<[f32; 4]>();
@@ -497,7 +501,7 @@ unsafe fn encode_gpu_postfx_pipeline(
     let want_streaks = post.streaks_strength > 1e-4 && post.streaks_count > 0;
     let want_bloom = post.bloom_strength > 1e-4;
     let rays = post.streaks_count.clamp(2, 8);
-    let scale_px = (post.bloom_radius * (w as f32 / 1920.0) * 0.5).clamp(2.0, 28.0);
+    let scale_px = (post.bloom_radius * (w as f32 / 1920.0) * 0.5).clamp(2.0, 24.0);
     let bloom_rad = (scale_px * 2.2).ceil() as i32;
     let bloom_sigma2 = 2.0 * scale_px * scale_px;
 
@@ -519,102 +523,116 @@ unsafe fn encode_gpu_postfx_pipeline(
         streak_dir_x: 1.0,
         streak_dir_y: 0.0,
         streak_step: 1.0,
-        streak_gain: post.streaks_strength * (1.2 / rays as f32),
+        streak_gain: post.streaks_strength * (2.4 / rays as f32),
         horiz: 1,
         accumulate: 0,
     };
 
-    let b_streak_acc = new_buffer_empty(dev, if want_streaks { half_bytes } else { 16 })?;
+    let b_streak_acc = new_buffer_empty(dev, if want_streaks { full_bytes } else { 16 })?;
     let b_bloom_a = new_buffer_empty(dev, if want_bloom { half_bytes } else { 16 })?;
     temp_bufs.push(b_streak_acc);
     temp_bufs.push(b_bloom_a);
 
-    if want_streaks || want_bloom {
-        let b_streak_peaks = new_buffer_empty(dev, if want_streaks { half_bytes } else { 16 })?;
+    // Full-resolution pinpoint Kawase iterative 4-tap diamond starlight glare
+    if want_streaks {
+        let b_streak_peaks = new_buffer_empty(dev, full_bytes)?;
+        let b_ping = new_buffer_empty(dev, full_bytes)?;
+        let b_pong = new_buffer_empty(dev, full_bytes)?;
         temp_bufs.push(b_streak_peaks);
+        temp_bufs.push(b_ping);
+        temp_bufs.push(b_pong);
 
-        // Extract bright highlights for streaks + bloom + zero streak_acc
         let enc = msg0(cmd, "computeCommandEncoder");
-        msg1_void_id(enc, "setComputePipelineState:", ctx.pso_extract);
+        msg1_void_id(enc, "setComputePipelineState:", ctx.pso_extract_streaks);
         set_buffer(enc, active_hdr, 0, 0);
         set_buffer(enc, b_streak_peaks, 0, 1);
         set_buffer(enc, b_streak_acc, 0, 2);
-        set_buffer(enc, b_bloom_a, 0, 3);
-        set_bytes(enc, &pf, 4);
+        set_bytes(enc, &pf, 3);
+        dispatch_threads(enc, grid_full, safe_tg(ctx.pso_extract_streaks, 16, 16));
+        msg0_void(enc, "endEncoding");
+
+        let tg_st = safe_tg(ctx.pso_streak, 16, 16);
+        let base_ang = post.streaks_angle_deg.to_radians();
+        for r in 0..rays {
+            let ang = base_ang + (r as f32) * std::f32::consts::TAU / (rays as f32);
+            pf.streak_dir_x = ang.cos();
+            pf.streak_dir_y = ang.sin();
+
+            // Pass 0: peaks -> ping (step 1 px full-res)
+            pf.streak_step = 1.0;
+            pf.accumulate = 0;
+            let e0 = msg0(cmd, "computeCommandEncoder");
+            msg1_void_id(e0, "setComputePipelineState:", ctx.pso_streak);
+            set_buffer(e0, b_streak_peaks, 0, 0);
+            set_buffer(e0, b_ping, 0, 1);
+            set_bytes(e0, &pf, 2);
+            dispatch_threads(e0, grid_full, tg_st);
+            msg0_void(e0, "endEncoding");
+
+            // Pass 1: ping -> pong (step 3 px full-res)
+            pf.streak_step = 3.0;
+            let e1 = msg0(cmd, "computeCommandEncoder");
+            msg1_void_id(e1, "setComputePipelineState:", ctx.pso_streak);
+            set_buffer(e1, b_ping, 0, 0);
+            set_buffer(e1, b_pong, 0, 1);
+            set_bytes(e1, &pf, 2);
+            dispatch_threads(e1, grid_full, tg_st);
+            msg0_void(e1, "endEncoding");
+
+            // Pass 2: pong -> ping (step 9 px full-res)
+            pf.streak_step = 9.0;
+            let e2 = msg0(cmd, "computeCommandEncoder");
+            msg1_void_id(e2, "setComputePipelineState:", ctx.pso_streak);
+            set_buffer(e2, b_pong, 0, 0);
+            set_buffer(e2, b_ping, 0, 1);
+            set_bytes(e2, &pf, 2);
+            dispatch_threads(e2, grid_full, tg_st);
+            msg0_void(e2, "endEncoding");
+
+            // Pass 3: ping +=> streak_acc (step 24 px full-res, direct accumulate!)
+            pf.streak_step = 24.0;
+            pf.accumulate = 1;
+            let e3 = msg0(cmd, "computeCommandEncoder");
+            msg1_void_id(e3, "setComputePipelineState:", ctx.pso_streak);
+            set_buffer(e3, b_ping, 0, 0);
+            set_buffer(e3, b_streak_acc, 0, 1);
+            set_bytes(e3, &pf, 2);
+            dispatch_threads(e3, grid_full, tg_st);
+            msg0_void(e3, "endEncoding");
+        }
+    }
+
+    // Half-resolution Soft-Knee Separable Gaussian Bloom (H + V)
+    if want_bloom {
+        let enc = msg0(cmd, "computeCommandEncoder");
+        msg1_void_id(enc, "setComputePipelineState:", ctx.pso_extract);
+        set_buffer(enc, active_hdr, 0, 0);
+        set_buffer(enc, b_bloom_a, 0, 1);
+        set_bytes(enc, &pf, 2);
         dispatch_threads(enc, grid_half, safe_tg(ctx.pso_extract, 16, 16));
         msg0_void(enc, "endEncoding");
 
-        // Kawase iterative 4-tap diamond starlight glare
-        if want_streaks {
-            let b_ping = new_buffer_empty(dev, half_bytes)?;
-            let b_pong = new_buffer_empty(dev, half_bytes)?;
-            temp_bufs.push(b_ping);
-            temp_bufs.push(b_pong);
-            let tg_st = safe_tg(ctx.pso_streak, 16, 16);
-            let base_ang = post.streaks_angle_deg.to_radians();
-            for r in 0..rays {
-                let ang = base_ang + (r as f32) * std::f32::consts::TAU / (rays as f32);
-                pf.streak_dir_x = ang.cos();
-                pf.streak_dir_y = ang.sin();
+        let b_bloom_b = new_buffer_empty(dev, half_bytes)?;
+        temp_bufs.push(b_bloom_b);
+        let tg_bl = safe_tg(ctx.pso_bloom, 16, 16);
 
-                // Pass 0: peaks -> ping (step 1)
-                pf.streak_step = 1.0;
-                pf.accumulate = 0;
-                let e0 = msg0(cmd, "computeCommandEncoder");
-                msg1_void_id(e0, "setComputePipelineState:", ctx.pso_streak);
-                set_buffer(e0, b_streak_peaks, 0, 0);
-                set_buffer(e0, b_ping, 0, 1);
-                set_bytes(e0, &pf, 2);
-                dispatch_threads(e0, grid_half, tg_st);
-                msg0_void(e0, "endEncoding");
+        pf.horiz = 1;
+        let eh = msg0(cmd, "computeCommandEncoder");
+        msg1_void_id(eh, "setComputePipelineState:", ctx.pso_bloom);
+        set_buffer(eh, b_bloom_a, 0, 0);
+        set_buffer(eh, b_bloom_b, 0, 1);
+        set_bytes(eh, &pf, 2);
+        dispatch_threads(eh, grid_half, tg_bl);
+        msg0_void(eh, "endEncoding");
 
-                // Pass 1: ping -> pong (step 4)
-                pf.streak_step = 4.0;
-                let e1 = msg0(cmd, "computeCommandEncoder");
-                msg1_void_id(e1, "setComputePipelineState:", ctx.pso_streak);
-                set_buffer(e1, b_ping, 0, 0);
-                set_buffer(e1, b_pong, 0, 1);
-                set_bytes(e1, &pf, 2);
-                dispatch_threads(e1, grid_half, tg_st);
-                msg0_void(e1, "endEncoding");
-
-                // Pass 2: pong +=> streak_acc (step 16, direct accumulate!)
-                pf.streak_step = 16.0;
-                pf.accumulate = 1;
-                let e2 = msg0(cmd, "computeCommandEncoder");
-                msg1_void_id(e2, "setComputePipelineState:", ctx.pso_streak);
-                set_buffer(e2, b_pong, 0, 0);
-                set_buffer(e2, b_streak_acc, 0, 1);
-                set_bytes(e2, &pf, 2);
-                dispatch_threads(e2, grid_half, tg_st);
-                msg0_void(e2, "endEncoding");
-            }
-        }
-
-        // Separable Gaussian Bloom (H + V)
-        if want_bloom {
-            let b_bloom_b = new_buffer_empty(dev, half_bytes)?;
-            temp_bufs.push(b_bloom_b);
-            let tg_bl = safe_tg(ctx.pso_bloom, 16, 16);
-
-            pf.horiz = 1;
-            let eh = msg0(cmd, "computeCommandEncoder");
-            msg1_void_id(eh, "setComputePipelineState:", ctx.pso_bloom);
-            set_buffer(eh, b_bloom_a, 0, 0);
-            set_buffer(eh, b_bloom_b, 0, 1);
-            set_bytes(eh, &pf, 2);
-            dispatch_threads(eh, grid_half, tg_bl);
-            msg0_void(eh, "endEncoding");
-
-            pf.horiz = 0;
-            let ev = msg0(cmd, "computeCommandEncoder");
-            msg1_void_id(ev, "setComputePipelineState:", ctx.pso_bloom);
-            set_buffer(ev, b_bloom_b, 0, 0);
-            set_buffer(ev, b_bloom_a, 0, 1);
-            set_bytes(ev, &pf, 2);
-            dispatch_threads(ev, grid_half, tg_bl);
-            msg0_void(ev, "endEncoding");
-        }
+        pf.horiz = 0;
+        let ev = msg0(cmd, "computeCommandEncoder");
+        msg1_void_id(ev, "setComputePipelineState:", ctx.pso_bloom);
+        set_buffer(ev, b_bloom_b, 0, 0);
+        set_buffer(ev, b_bloom_a, 0, 1);
+        set_bytes(ev, &pf, 2);
+        dispatch_threads(ev, grid_half, tg_bl);
+        msg0_void(ev, "endEncoding");
     }
 
     // 3. Final AgX Filmic Tonemapping + Vignette + Fade + compact sRGB8 packing!

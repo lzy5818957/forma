@@ -744,7 +744,7 @@ fn eval_brdf(n: F3, v: F3, l: F3, base: F3, metallic: f32, rough: f32, coat: f32
         let cg = smith_g1(ndv, ca2) * smith_g1(ndl, ca2);
         let cf = 0.04 + 0.96 * (1.0 - vdh).clamp(0.0, 1.0).powi(5);
         let cspec = (cd * cg * cf * coat / (4.0 * ndv * ndl + 1e-6)).min(35.0);
-        total = total.add(F3(cspec, cspec, cspec));
+        total = total.mul(1.0 - coat * cf).add(F3(cspec, cspec, cspec));
     }
     total
 }

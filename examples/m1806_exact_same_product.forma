@@ -1,8 +1,9 @@
 # =============================================================================
 # RISING GUITAR M-1806 — Exact Same-Product Apples-to-Apples Benchmark
-# Loads the IDENTICAL 150k-triangle factory CAD M-1806 mesh used in Blender 5.2,
-# with identical camera trajectories, lighting rig, AgX, Kawase starlight glare,
-# 4-pass GPU A-Trous denoising, typography & 48 kHz procedural audio —
+# Loads the IDENTICAL 118k-triangle factory CAD M-1806 mesh used in Blender 5.2,
+# with IDENTICAL 220° axial hex-nut threading rotation, exact softbox angles,
+# VelvetVoidFloor, 3-keyframe macro camera arc, AgX, full-res Kawase starlight
+# glare, mirror-preserving GPU denoising, typography & 48 kHz audio —
 # rendered 100% by Forma's 1.8 MB All-GPU Metal engine!
 # =============================================================================
 
@@ -21,75 +22,91 @@ is_end = step(0.750, t)
 
 # 1. Load exact lossless factory-CAD M-1806 parts (100% identical to Blender M1806_Luxury_Master.blend!)
 housing_post = load("/Users/zunyilin/Documents/Projects/XtoS/assets/m1806_uncompressed/housing_post.glb")
-  | mat("mirror_chrome", color=(0.95, 0.97, 0.995), metallic=1.0, roughness=0.024, coat=0.35, coat_roughness=0.010, ior=2.5, micro_roughness=0.018)
+  | smooth(32)
+  | mat("mirror_chrome", color=(0.95, 0.97, 0.995), metallic=1.0, roughness=0.022, coat=0.35, coat_roughness=0.010, ior=2.5, micro_roughness=0.014)
 
 sculpted_button = load("/Users/zunyilin/Documents/Projects/XtoS/assets/m1806_uncompressed/sculpted_button.glb")
-  | mat("mirror_chrome", color=(0.95, 0.97, 0.995), metallic=1.0, roughness=0.022, coat=0.38, coat_roughness=0.010, ior=2.5, micro_roughness=0.016)
+  | smooth(42)
+  | mat("mirror_chrome", color=(0.95, 0.97, 0.995), metallic=1.0, roughness=0.020, coat=0.35, coat_roughness=0.010, ior=2.5, micro_roughness=0.014)
 
 brushed_parts = load("/Users/zunyilin/Documents/Projects/XtoS/assets/m1806_uncompressed/brushed_parts.glb")
-  | mat("brushed_stainless", color=(0.87, 0.89, 0.92), metallic=1.0, roughness=0.16, coat=0.12, coat_roughness=0.04, micro_roughness=0.04)
+  | smooth(30)
+  | mat("brushed_stainless", color=(0.87, 0.89, 0.92), metallic=1.0, roughness=0.16, coat=0.08, coat_roughness=0.04, micro_roughness=0.04)
 
 graphite_ring = load("/Users/zunyilin/Documents/Projects/XtoS/assets/m1806_uncompressed/graphite_ring.glb")
+  | smooth(35)
   | mat("graphite_collar", color=(0.04, 0.043, 0.05), metallic=0.35, roughness=0.30)
 
-# Mechanical threading animation in Act 2 (exact same world threading axis (0.95106, -0.30902, 0) as Blender!)
-nut_glide = (1.0 - smoothstep(0.0, 0.78, u_macro)) * is_macro
+# Exact Mechanical Threading Animation in Act 2:
+# Identical to Blender Shot 2 (f106 -> f188): hex nut spins 220° around its -18° world threading axis
+# pivoted at HexNutPivot (0.074839, -0.009124, 0.107927) while gliding 0.058m onto the bushing!
+nut_glide = (1.0 - smoothstep(0.0, 0.788, u_macro)) * is_macro
 nut_dist = 0.058 * nut_glide
 wash_dist = 0.026 * nut_glide
+nut_rot_deg = 220.0 * nut_glide
 
 hex_nut = load("/Users/zunyilin/Documents/Projects/XtoS/assets/m1806_uncompressed/hex_nut.glb")
-  | move(0.95106 * nut_dist, -0.30902 * nut_dist, 0.0)
-  | mat("mirror_chrome", color=(0.95, 0.97, 0.995), metallic=1.0, roughness=0.026, coat=0.35, coat_roughness=0.012, ior=2.5, micro_roughness=0.018)
+  | smooth(30)
+  | rot(0.0, 0.0, 18.0, pivot=(0.074839, -0.009124, 0.107927))
+  | rot(nut_rot_deg, 0.0, 0.0, pivot=(0.074839, -0.009124, 0.107927))
+  | rot(0.0, 0.0, -18.0, pivot=(0.074839, -0.009124, 0.107927))
+  | move(0.951057 * nut_dist, -0.309017 * nut_dist, 0.0)
+  | mat("mirror_chrome", color=(0.95, 0.97, 0.995), metallic=1.0, roughness=0.024, coat=0.35, coat_roughness=0.010, ior=2.5, micro_roughness=0.014)
 
 flat_washer = load("/Users/zunyilin/Documents/Projects/XtoS/assets/m1806_uncompressed/flat_washer.glb")
-  | move(0.95106 * wash_dist, -0.30902 * wash_dist, 0.0)
-  | mat("mirror_chrome", color=(0.95, 0.97, 0.995), metallic=1.0, roughness=0.026, coat=0.35, coat_roughness=0.012, ior=2.5, micro_roughness=0.018)
+  | smooth(30)
+  | move(0.951057 * wash_dist, -0.309017 * wash_dist, 0.0)
+  | mat("mirror_chrome", color=(0.95, 0.97, 0.995), metallic=1.0, roughness=0.024, coat=0.35, coat_roughness=0.010, ior=2.5, micro_roughness=0.014)
 
-# 2. Identical Polished Black Obsidian Pedestal Stage
+# 2. Identical Polished Black Obsidian Pedestal Stage + Infinite Matte VelvetVoidFloor
 obsidian_plinth = cyl(0.48, 0.045, segs=128, at=(0, 0, -0.0225))
   | bevel(top_rim, 0.004, segs=3)
-  | mat("obsidian", color=(0.003, 0.0035, 0.005), metallic=0.04, roughness=0.036, coat=0.80, coat_roughness=0.020, ior=1.52, micro_roughness=0.028)
+  | mat("obsidian", color=(0.003, 0.0035, 0.005), metallic=0.04, roughness=0.036, coat=0.75, coat_roughness=0.025, ior=1.52, micro_roughness=0.024)
 
 obsidian_base = cyl(0.60, 0.035, segs=128, at=(0, 0, -0.0625))
   | bevel(top_rim, 0.004, segs=3)
-  | mat("obsidian", color=(0.003, 0.0035, 0.005), metallic=0.04, roughness=0.042, coat=0.75, coat_roughness=0.025, ior=1.52, micro_roughness=0.030)
+  | mat("obsidian", color=(0.003, 0.0035, 0.005), metallic=0.04, roughness=0.042, coat=0.75, coat_roughness=0.025, ior=1.52, micro_roughness=0.026)
 
 # Delicate floating diamond stardust bokeh motes
 mote_dz = 0.04 * t
-stardust_1 = sphere(0.0045, at=(-0.42, 1.38, 0.34 + mote_dz))
-  | mat("mote", color=(0.90, 0.94, 1.0), emission=(0.90, 0.94, 1.0), emission_strength=4.5)
-stardust_2 = sphere(0.0040, at=(0.54, 1.56, 0.48 + mote_dz * 0.8))
-  | mat("mote", color=(0.90, 0.94, 1.0), emission=(0.90, 0.94, 1.0), emission_strength=4.2)
-stardust_3 = sphere(0.0036, at=(0.14, 1.72, 0.56 + mote_dz * 1.1))
+stardust_1 = sphere(0.0014, at=(-0.42, 1.38, 0.34 + mote_dz))
   | mat("mote", color=(0.90, 0.94, 1.0), emission=(0.90, 0.94, 1.0), emission_strength=3.8)
-stardust_4 = sphere(0.0042, at=(-0.66, 1.60, 0.24 + mote_dz * 0.9))
-  | mat("mote", color=(0.90, 0.94, 1.0), emission=(0.90, 0.94, 1.0), emission_strength=4.0)
+stardust_2 = sphere(0.0012, at=(0.54, 1.56, 0.48 + mote_dz * 0.8))
+  | mat("mote", color=(0.90, 0.94, 1.0), emission=(0.90, 0.94, 1.0), emission_strength=3.8)
+stardust_3 = sphere(0.0011, at=(0.14, 1.72, 0.56 + mote_dz * 1.1))
+  | mat("mote", color=(0.90, 0.94, 1.0), emission=(0.90, 0.94, 1.0), emission_strength=3.5)
+stardust_4 = sphere(0.0013, at=(-0.66, 1.60, 0.24 + mote_dz * 0.9))
+  | mat("mote", color=(0.90, 0.94, 1.0), emission=(0.90, 0.94, 1.0), emission_strength=3.6)
 
-# 3. Exact Same Obsidian World & 7-Light Jewelry Studio Rig (matched to build_and_lookdev.py!)
+# 3. Exact Obsidian World & 7-Light Jewelry Studio Rig (EXACT Blender world normals & intensities!)
 world(color=(0.0018, 0.0022, 0.0032), strength=1.0)
 
-# Overhead Sweeping Luxury Ribbon Softbox ("扫光" key light)
+# Overhead Sweeping Luxury Ribbon Softbox (exact downward+forward emit_dir extracted from M1806_Luxury_Master.blend!)
 sw_x = select(is_end, lerp(-0.30, 0.35, e_end), select(is_macro, lerp(-0.30, 0.65, e_macro), lerp(-0.60, 0.55, e_intro)))
 sw_y = select(is_end, lerp(-0.58, -0.35, e_end), select(is_macro, lerp(-0.55, 0.20, e_macro), lerp(-0.45, -0.50, e_intro)))
-light_area(pos=(sw_x, sw_y, 1.10), target=(0.0, 0.0, 0.16), width=1.80, height=0.38, color=(0.96, 0.985, 1.0), strength=14.0, gradient=true, visible=false)
+sw_z = select(is_end, 1.06, select(is_macro, lerp(1.02, 0.98, e_macro), lerp(1.12, 1.08, e_intro)))
+swt_x = select(is_end, lerp(-0.628, 0.483, e_end), select(is_macro, lerp(-0.596, 1.168, e_macro), lerp(-1.162, 0.998, e_intro)))
+swt_y = select(is_end, lerp(-1.135, -0.998, e_end), select(is_macro, lerp(-1.141, -0.157, e_macro), lerp(-0.858, -1.109, e_intro)))
+swt_z = select(is_end, lerp(-0.294, -0.286, e_end), select(is_macro, lerp(-0.326, -0.382, e_macro), lerp(-0.210, -0.215, e_intro)))
+light_area(pos=(sw_x, sw_y, sw_z), target=(swt_x, swt_y, swt_z), width=1.80, height=0.36, color=(0.96, 0.985, 1.0), strength=14.0, gradient=true, visible=false)
 
-# Front-Left Broad Cool-Platinum Softbox (silky silver gradients across sculpted tulip crown!)
-light_area(pos=(-1.20, -1.05, 0.56), target=(0.0, 0.0, 0.22), width=1.35, height=1.05, color=(0.94, 0.97, 1.0), strength=6.8, gradient=true, visible=false)
+# Front-Left Broad Cool-Platinum Softbox (exact rot_deg=(68, 0, -45))
+light_area(pos=(-1.20, -1.05, 0.56), target=(-0.2166, -0.0666, -0.0019), width=1.35, height=1.05, color=(0.94, 0.97, 1.0), strength=6.2, gradient=true, visible=false)
 
-# Front-Right Soft Satin Silver Wrap Fill
-light_area(pos=(1.15, -1.18, 0.50), target=(0.0, 0.0, 0.20), width=1.35, height=0.90, color=(0.90, 0.94, 0.99), strength=3.8, gradient=true, visible=false)
+# Front-Right Soft Satin Silver Wrap Fill (exact rot_deg=(72, 0, 44))
+light_area(pos=(1.15, -1.18, 0.50), target=(0.1590, -0.1538, 0.0365), width=1.35, height=0.90, color=(0.90, 0.94, 0.99), strength=3.4, gradient=true, visible=false)
 
-# Rear-Right Razor Ice-White Rim Strip
-light_area(pos=(0.98, 0.72, 0.85), target=(0.0, 0.0, 0.20), width=0.28, height=1.10, color=(0.86, 0.94, 1.0), strength=22.0, gradient=true, visible=false)
+# Rear-Right Razor Ice-White Rim Strip (exact rot_deg=(58, 0, 128))
+light_area(pos=(0.98, 0.72, 0.85), target=(-0.0224, -0.0632, 0.0551), width=0.28, height=1.10, color=(0.86, 0.94, 1.0), strength=22.0, gradient=true, visible=false)
 
-# Rear-Left High Rim Strip (carves platinum halo along crown silhouette)
-light_area(pos=(-0.92, 0.88, 0.76), target=(0.0, 0.0, 0.22), width=0.34, height=1.15, color=(0.92, 0.96, 1.0), strength=16.0, gradient=true, visible=false)
+# Rear-Left High Rim Strip (exact rot_deg=(60, 0, -135))
+light_area(pos=(-0.92, 0.88, 0.76), target=(-0.0014, -0.0386, 0.0100), width=0.34, height=1.15, color=(0.92, 0.96, 1.0), strength=16.0, gradient=true, visible=false)
 
-# Subtle Warm-Champagne Low Accent Kicker
-light_area(pos=(0.72, -0.82, 0.22), target=(0.0, 0.0, 0.12), width=0.72, height=0.26, color=(1.0, 0.92, 0.80), strength=3.2, gradient=true, visible=false)
+# Subtle Warm-Champagne Low Accent Kicker (exact rot_deg=(82, 0, 38))
+light_area(pos=(0.72, -0.82, 0.22), target=(-0.1945, 0.3505, 0.0112), width=0.72, height=0.26, color=(1.0, 0.92, 0.80), strength=3.0, gradient=true, visible=false)
 
-# Tight Gallery Pool Spotlight
-light_spot(pos=(-0.10, -0.22, 1.65), target=(0.0, 0.0, 0.14), color=(0.95, 0.975, 1.0), energy=24.0, angle=36, blend=0.88, radius=0.10)
+# Tight Gallery Pool Spotlight (exact rot_deg=(8, -3, 0))
+light_spot(pos=(-0.10, -0.22, 1.65), target=(-0.0223, -0.0112, 0.1666), color=(0.95, 0.975, 1.0), energy=24.0, angle=36, blend=0.88, radius=0.10)
 
 # 4. Exact Same 3-Act Camera Trajectories from build_and_lookdev.py!
 # Act 1 (0..4.5s): Exact Blender Shot 4 Hero Orbit (Breakdown Intro!)
@@ -99,13 +116,14 @@ c1_x = cos(ang_intro) * rad_intro
 c1_y = sin(ang_intro) * rad_intro
 c1_z = lerp(0.28, 0.48, e_intro)
 
-# Act 2 (4.5..9.0s): Exact Blender Shot 2 Macro Precision Threads (c_nut = 0.0430, 0.0011, 0.1081)
+# Act 2 (4.5..9.0s): Exact Blender Shot 2 3-Keyframe Curved Arc (f106 -> f158 -> f210)
 s2_tx = lerp(0.0830, 0.0330, e_macro)
 s2_ty = 0.0011
 s2_tz = 0.1181
-c2_x = s2_tx + lerp(0.36, -0.14, e_macro)
-c2_y = s2_ty + lerp(-0.76, -0.74, e_macro)
-c2_z = s2_tz + lerp(0.22, 0.12, e_macro)
+arch_m = 4.0 * e_macro * (1.0 - e_macro)
+c2_x = lerp(0.4430, -0.1070, e_macro) + 0.0350 * arch_m
+c2_y = lerp(-0.7589, -0.7389, e_macro) - 0.0500 * arch_m
+c2_z = lerp(0.3381, 0.2381, e_macro) - 0.0100 * arch_m
 
 # Act 3 (9.0..12.0s): Exact Blender Shot 5 Signature End Card
 c3_x = lerp(-0.78, -0.84, e_end)
@@ -122,23 +140,23 @@ tgt_y = select(is_end, 0.0, select(is_macro, s2_ty, 0.0))
 tgt_z = select(is_end, 0.235, select(is_macro, s2_tz, 0.235))
 
 lens_mm = select(is_end, lerp(58.0, 60.0, e_end), select(is_macro, lerp(82.0, 84.0, e_macro), 56.0))
-fstop_v = select(is_end, 7.1, select(is_macro, 4.5, 6.3))
+fstop_v = select(is_end, 7.1, select(is_macro, lerp(4.5, 4.8, e_macro), 6.3))
 
 camera(pos=(cam_x, cam_y, cam_z), target=(tgt_x, tgt_y, tgt_z), lens=lens_mm, fstop=fstop_v, blades=9)
 
-# 5. Post-FX (matched to Blender AgX Medium-High Contrast + 4-pt Starlight Streaks + Bloom!)
+# 5. Crisp Optical Post-FX (Matched to Blender AgX Medium-High Contrast + Pinpoint 4-pt Glare + Zero-Fog Bloom!)
 fade_in = smoothstep(0.0, 0.03, t)
 fade_out = 1.0 - smoothstep(0.955, 1.0, t)
 post(
   exposure=0.22,
-  contrast=1.08,
-  streaks=0.26,
-  streaks_threshold=3.0,
+  contrast=1.10,
+  streaks=0.18,
+  streaks_threshold=4.2,
   streaks_count=4,
   streaks_angle=32,
-  bloom=0.14,
-  bloom_threshold=1.65,
-  bloom_radius=18,
+  bloom=0.065,
+  bloom_threshold=2.0,
+  bloom_radius=11,
   denoise=true,
   vignette=0.22,
   fade=fade_in * fade_out

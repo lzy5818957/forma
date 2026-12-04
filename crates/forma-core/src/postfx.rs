@@ -257,9 +257,10 @@ fn add_bloom(hdr: &mut [[f32; 3]], w: usize, h: usize, cfg: &PostConfig) {
             let c = hdr[sy * w + sx];
             let l = luma(c);
             if l > thresh {
-                let soft = ((l - thresh) / (l + 0.5)).min(1.0);
-                let cap = l.min(18.0) / l.max(1e-5);
-                buf[dy * dw + dx] = [c[0] * soft * cap, c[1] * soft * cap, c[2] * soft * cap];
+                let ex = l - thresh;
+                let comp = ex / (1.0 + 0.50 * ex);
+                let sc = comp / l.max(1e-5);
+                buf[dy * dw + dx] = [c[0] * sc, c[1] * sc, c[2] * sc];
             }
         }
     }

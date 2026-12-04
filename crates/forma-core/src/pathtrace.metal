@@ -231,7 +231,7 @@ inline float3 eval_brdf(
         float m = clamp(1.0f - vdh, 0.0f, 1.0f);
         float cf = 0.04f + 0.96f * m * m * m * m * m;
         float cs = min((cd * cg * cf * coat) / (4.0f * ndv * ndl + 1e-6f), 35.0f);
-        tot += float3(cs);
+        tot = tot * (1.0f - coat * cf) + float3(cs);
     }
     return tot;
 }
@@ -738,8 +738,10 @@ kernel void kernel_pathtrace(
                     float ndl = dot(n, l);
                     if (ndl <= 1e-5f) break;
                     float3 f = fresnel_schlick(f0, max(dot(v, h), 0.0f));
+                    float mh_c = clamp(1.0f - max(dot(v, h), 0.0f), 0.0f, 1.0f);
+                    float coat_att = 1.0f - coat * (0.04f + 0.96f * mh_c * mh_c * mh_c * mh_c * mh_c);
                     float g2 = smith_g1(ndl, alpha * alpha);
-                    throughput *= f * min(g2 / max(p_spec, 1e-4f), 4.0f);
+                    throughput *= f * coat_att * min(g2 / max(p_spec, 1e-4f), 4.0f);
                     ro = sro;
                     rd = l;
                     last_spec = !use_nee_areas;
@@ -796,7 +798,7 @@ kernel void kernel_atrous_denoise(
     float3 c0 = src_hdr[pi].xyz;
     float4 nd0 = normal_d[pi];
     float l0 = dot(c0, float3(0.2126f, 0.7152f, 0.0722f));
-    if (!isfinite(nd0.w) || l0 > 6.5f) {
+    if (!isfinite(nd0.w) || l0 > 3.2f) {
         dst_hdr[pi] = float4(c0, 1.0f);
         return;
     }
@@ -883,12 +885,46 @@ inline float3 sample_bilinear_f4(device const float4* buf, uint w, uint h, float
     return mix(top, bot, ty);
 }
 
-kernel void kernel_postfx_extract(
+kernel void kernel_postfx_extract_streaks(
     device const float4* hdr         [[buffer(0)]],
     device float4* out_streak_peaks  [[buffer(1)]],
     device float4* out_streak_acc    [[buffer(2)]],
-    device float4* out_bloom_a       [[buffer(3)]],
-    constant PostFxParams& P         [[buffer(4)]],
+    constant PostFxParams& P         [[buffer(3)]],
+    uint2 gid                        [[thread_position_in_grid]]
+) {
+    if (gid.x >= P.w || gid.y >= P.h) return;
+    uint pi = gid.y * P.w + gid.x;
+    float3 c = hdr[pi].xyz;
+    float l = dot(c, float3(0.2126f, 0.7152f, 0.0722f));
+
+    float3 sp = float3(0.0f);
+    if (P.streaks_strength > 1e-4f && l > P.streaks_threshold) {
+        // Isolate pinpoint specular highlights vs wide flat softbox reflections so stars stay needle-sharp!
+        int x = int(gid.x);
+        int y = int(gid.y);
+        int xm = max(x - 3, 0);
+        int xp = min(x + 3, int(P.w) - 1);
+        int ym = max(y - 3, 0);
+        int yp = min(y + 3, int(P.h) - 1);
+        float l_nbr = 0.25f * (
+            dot(hdr[uint(y) * P.w + uint(xm)].xyz, float3(0.2126f, 0.7152f, 0.0722f)) +
+            dot(hdr[uint(y) * P.w + uint(xp)].xyz, float3(0.2126f, 0.7152f, 0.0722f)) +
+            dot(hdr[uint(ym) * P.w + uint(x)].xyz, float3(0.2126f, 0.7152f, 0.0722f)) +
+            dot(hdr[uint(yp) * P.w + uint(x)].xyz, float3(0.2126f, 0.7152f, 0.0722f))
+        );
+        float peak_boost = clamp((l - l_nbr * 0.78f) / max(l * 0.45f, 1e-4f), 0.0f, 1.0f);
+        float ex = l - P.streaks_threshold;
+        float comp = (ex / (1.0f + 0.25f * ex)) * peak_boost;
+        sp = c * (comp / max(l, 1e-5f));
+    }
+    out_streak_peaks[pi] = float4(sp, 0.0f);
+    out_streak_acc[pi] = float4(0.0f);
+}
+
+kernel void kernel_postfx_extract(
+    device const float4* hdr         [[buffer(0)]],
+    device float4* out_bloom_a       [[buffer(1)]],
+    constant PostFxParams& P         [[buffer(2)]],
     uint2 gid                        [[thread_position_in_grid]]
 ) {
     if (gid.x >= P.dw || gid.y >= P.dh) return;
@@ -898,20 +934,12 @@ kernel void kernel_postfx_extract(
     float3 c = hdr[sy * P.w + sx].xyz;
     float l = dot(c, float3(0.2126f, 0.7152f, 0.0722f));
 
-    float3 sp = float3(0.0f);
-    if (P.streaks_strength > 1e-4f && l > P.streaks_threshold) {
-        float excess = min((l - P.streaks_threshold) / (l + 1.5f), 1.0f);
-        float val = min(l - P.streaks_threshold, 8.0f) * excess / max(l, 1e-5f);
-        sp = c * val;
-    }
-    out_streak_peaks[di] = float4(sp, 0.0f);
-    out_streak_acc[di] = float4(0.0f);
-
+    // Soft-knee compressed excess bloom (eliminates milky white haze on hot mirror chrome!)
     float3 bp = float3(0.0f);
     if (P.bloom_strength > 1e-4f && l > P.bloom_threshold) {
-        float soft = min((l - P.bloom_threshold) / (l + 0.5f), 1.0f);
-        float cap = min(l, 18.0f) / max(l, 1e-5f);
-        bp = c * (soft * cap);
+        float ex = l - P.bloom_threshold;
+        float comp = ex / (1.0f + 0.50f * ex);
+        bp = c * (comp / max(l, 1e-5f));
     }
     out_bloom_a[di] = float4(bp, 0.0f);
 }
@@ -922,22 +950,22 @@ kernel void kernel_kawase_streak(
     constant PostFxParams& P      [[buffer(2)]],
     uint2 gid                     [[thread_position_in_grid]]
 ) {
-    if (gid.x >= P.dw || gid.y >= P.dh) return;
+    if (gid.x >= P.w || gid.y >= P.h) return;
     float fx = float(gid.x);
     float fy = float(gid.y);
     float step = P.streak_step;
-    float fade = 0.87f;
+    float fade = 0.89f;
     float w0 = 1.0f;
-    float w1 = pow(fade, step);
-    float w2 = pow(fade, step * 2.0f);
-    float w3 = pow(fade, step * 3.0f);
+    float w1 = pow(fade, step * 0.55f);
+    float w2 = pow(fade, step * 1.10f);
+    float w3 = pow(fade, step * 1.65f);
     float inv_norm = 1.0f / (w0 + w1 + w2 + w3);
 
-    uint di = gid.y * P.dw + gid.x;
-    float3 c0 = src_ping[di].xyz;
-    float3 c1 = sample_bilinear_f4(src_ping, P.dw, P.dh, fx + P.streak_dir_x * step, fy + P.streak_dir_y * step);
-    float3 c2 = sample_bilinear_f4(src_ping, P.dw, P.dh, fx + P.streak_dir_x * (step * 2.0f), fy + P.streak_dir_y * (step * 2.0f));
-    float3 c3 = sample_bilinear_f4(src_ping, P.dw, P.dh, fx + P.streak_dir_x * (step * 3.0f), fy + P.streak_dir_y * (step * 3.0f));
+    uint pi = gid.y * P.w + gid.x;
+    float3 c0 = src_ping[pi].xyz;
+    float3 c1 = sample_bilinear_f4(src_ping, P.w, P.h, fx + P.streak_dir_x * step, fy + P.streak_dir_y * step);
+    float3 c2 = sample_bilinear_f4(src_ping, P.w, P.h, fx + P.streak_dir_x * (step * 2.0f), fy + P.streak_dir_y * (step * 2.0f));
+    float3 c3 = sample_bilinear_f4(src_ping, P.w, P.h, fx + P.streak_dir_x * (step * 3.0f), fy + P.streak_dir_y * (step * 3.0f));
 
     float3 res = float3(
         (c0.x * w0 + c1.x * w1 + c2.x * w2 * 0.96f + c3.x * w3 * 0.90f) * inv_norm,
@@ -945,9 +973,9 @@ kernel void kernel_kawase_streak(
         (c0.z * w0 + c1.z * w1 + c2.z * w2 * 1.05f + c3.z * w3 * 1.12f) * inv_norm
     );
     if (P.accumulate != 0u) {
-        dst_out[di] = float4(dst_out[di].xyz + res, 0.0f);
+        dst_out[pi] = float4(dst_out[pi].xyz + res, 0.0f);
     } else {
-        dst_out[di] = float4(res, 0.0f);
+        dst_out[pi] = float4(res, 0.0f);
     }
 }
 
@@ -993,7 +1021,7 @@ kernel void kernel_agx_tonemap(
     float fx = clamp((float(gid.x) + 0.5f) * 0.5f - 0.5f, 0.0f, float(P.dw - 1u));
     float fy = clamp((float(gid.y) + 0.5f) * 0.5f - 0.5f, 0.0f, float(P.dh - 1u));
     if (P.streaks_strength > 1e-4f) {
-        col += sample_bilinear_f4(streak_acc, P.dw, P.dh, fx, fy) * P.streak_gain;
+        col += streak_acc[pi].xyz * P.streak_gain;
     }
     if (P.bloom_strength > 1e-4f) {
         col += sample_bilinear_f4(bloom_buf, P.dw, P.dh, fx, fy) * P.bloom_strength;
