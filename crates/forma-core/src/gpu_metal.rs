@@ -61,7 +61,11 @@ pub struct GpuMat {
     pub ior: f32,
     pub transmission: f32,
     pub micro_roughness: f32,
-    pub _pad: f32,
+    pub subsurface: f32,
+    pub shader_id: u32,
+    pub shader_scale: f32,
+    pub _pad0: f32,
+    pub _pad1: f32,
 }
 
 #[repr(C)]
@@ -128,6 +132,23 @@ pub struct GpuParams {
     pub n_spots: u32,
     pub n_points: u32,
     pub seed_offset: u32,
+    // Physically-based atmospheric sky, directional sun, volumetric mist & Mie God Rays
+    pub sun_dir: [f32; 3],
+    pub sun_energy: f32,
+    pub sun_color: [f32; 3],
+    pub sun_cos_rad: f32,
+    pub sky_zenith: [f32; 3],
+    pub sky_clouds: f32,
+    pub sky_horizon: [f32; 3],
+    pub fog_density: f32,
+    pub sky_haze: [f32; 3],
+    pub fog_height: f32,
+    pub fog_color: [f32; 3],
+    pub fog_base_z: f32,
+    pub godrays: f32,
+    pub godray_g: f32,
+    pub time_sec: f32,
+    pub sky_enabled: u32,
 }
 
 #[repr(C)]

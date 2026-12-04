@@ -16,6 +16,19 @@ fn default_ior() -> f32 {
     1.5
 }
 
+fn default_shader_scale() -> f32 {
+    1.0
+}
+
+/// Built-in procedural surface shader IDs for pro-grade PBR rendering.
+pub const SHADER_STANDARD: u32 = 0;
+pub const SHADER_WATER: u32 = 1;
+pub const SHADER_MOSS_ROCK: u32 = 2;
+pub const SHADER_BARK: u32 = 3;
+pub const SHADER_FOLIAGE: u32 = 4;
+pub const SHADER_WATERFALL: u32 = 5;
+pub const SHADER_WOOD: u32 = 6;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Material {
     pub name: String,
@@ -36,6 +49,29 @@ pub struct Material {
     pub transmission: f32,
     #[serde(default)]
     pub micro_roughness: f32,
+    #[serde(default)]
+    pub subsurface: f32,
+    #[serde(default)]
+    pub shader: u32,
+    #[serde(default = "default_shader_scale")]
+    pub shader_scale: f32,
+}
+
+impl Material {
+    pub fn parse_shader(s: &str) -> Result<u32, String> {
+        match s.trim().to_lowercase().as_str() {
+            "" | "standard" | "default" | "pbr" => Ok(SHADER_STANDARD),
+            "water" | "lake" | "ocean" | "river" => Ok(SHADER_WATER),
+            "moss_rock" | "rock" | "cliff" | "stone" | "terrain" => Ok(SHADER_MOSS_ROCK),
+            "bark" | "trunk" => Ok(SHADER_BARK),
+            "foliage" | "leaf" | "leaves" | "maple" => Ok(SHADER_FOLIAGE),
+            "waterfall" | "foam" | "cascade" => Ok(SHADER_WATERFALL),
+            "wood" | "timber" | "lacquer" => Ok(SHADER_WOOD),
+            other => Err(format!(
+                "unknown shader '{other}' (expected standard, water, moss_rock, bark, foliage, waterfall, or wood)"
+            )),
+        }
+    }
 }
 
 impl Default for Material {
@@ -52,6 +88,9 @@ impl Default for Material {
             ior: 1.5,
             transmission: 0.0,
             micro_roughness: 0.0,
+            subsurface: 0.0,
+            shader: SHADER_STANDARD,
+            shader_scale: 1.0,
         }
     }
 }
@@ -154,7 +193,8 @@ impl PolyMesh {
         let face_n: Vec<Vec3> = (0..nf).map(|fi| self.face_normal(fi)).collect();
         let any_degen = face_n.iter().any(|n| n.len_sq() <= 1e-18);
 
-        if self.smooth_angle_deg.is_none() && !any_degen {
+        let is_flat = self.smooth_angle_deg.map_or(true, |deg| deg <= 1e-4);
+        if is_flat && !any_degen {
             return (0..nf)
                 .map(|fi| vec![face_n[fi]; self.faces[fi].verts.len()])
                 .collect();

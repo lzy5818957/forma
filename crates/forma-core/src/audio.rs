@@ -143,6 +143,131 @@ pub fn synthesize_audio(cues: &[AudioCue], duration_s: f64) -> Vec<i16> {
                 }
                 mix_stereo(&mut buf, (time_s.max(0.0) * sr) as usize, &clip);
             }
+            AudioCue::Pluck { time_s, freq_hz, dur_s, gain, pan, bright } => {
+                // Karplus-Strong physical plucked string (Guqin / Guzheng resonance)
+                let f = freq_hz.clamp(40.0, 4000.0);
+                let n = (dur_s.max(0.25) * sr) as usize;
+                let period = ((sr / f).round() as usize).clamp(12, 2400);
+                let mut delay = vec![0.0f64; period];
+                let mut rng = ((time_s * 10000.0) as u64)
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add((f * 97.0) as u64 | 1);
+                // Warm plucked burst with gentle fundamental bias (silk/nylon string character)
+                let mut lp_init = 0.0f64;
+                for (k, slot) in delay.iter_mut().enumerate() {
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let noise = (((rng >> 33) as f64) / (u32::MAX as f64 / 2.0)) - 1.0;
+                    lp_init += (0.28 + 0.45 * bright.clamp(0.0, 1.0) as f64) * (noise - lp_init);
+                    let ph = TAU * (k as f64) / (period as f64);
+                    *slot = lp_init * 0.65 + 0.35 * ph.sin();
+                }
+                let mut clip = vec![[0.0f32; 2]; n];
+                let (gl, gr) = pan_gains(pan);
+                let damp = 0.992 + 0.0068 * (1.0 - (-dur_s / 3.5).exp());
+                let alpha = (0.38 + 0.25 * bright.clamp(0.0, 1.0) as f64).clamp(0.25, 0.72);
+                let mut idx = 0usize;
+                let mut body_lp = 0.0f64;
+                for i in 0..n {
+                    let cur = delay[idx];
+                    let nxt = delay[(idx + 1) % period];
+                    let avg = (cur * alpha + nxt * (1.0 - alpha)) * damp;
+                    delay[idx] = avg;
+                    idx = (idx + 1) % period;
+                    let t = i as f64 / sr;
+                    // Subtle pitch slide micro-ornament + woody resonance body filter
+                    body_lp += 0.14 * (cur - body_lp);
+                    let env = (t / 0.004).min(1.0) * ((dur_s - t) / 0.18).clamp(0.0, 1.0);
+                    let v = ((cur * 0.65 + body_lp * 0.55) * env) as f32 * gain;
+                    clip[i] = [v * gl, v * gr];
+                }
+                mix_stereo(&mut buf, (time_s.max(0.0) * sr) as usize, &clip);
+            }
+            AudioCue::Flute { time_s, freq_hz, dur_s, gain, pan, vibrato } => {
+                // Expressive Xiao / Shakuhachi bamboo flute with breathy chiff & delayed vibrato
+                let f = freq_hz.clamp(120.0, 3200.0);
+                let n = (dur_s.max(0.3) * sr) as usize;
+                let mut clip = vec![[0.0f32; 2]; n];
+                let (gl, gr) = pan_gains(pan);
+                let mut phase = 0.0f64;
+                let mut rng = ((time_s * 7919.0) as u64)
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add((f * 31.0) as u64 | 1);
+                let mut bp1 = 0.0f64;
+                let mut bp2 = 0.0f64;
+                let vib_depth = 0.0085 * vibrato.clamp(0.0, 2.0) as f64;
+                for i in 0..n {
+                    let t = i as f64 / sr;
+                    let p = t / dur_s.max(0.3);
+                    // Delayed smooth vibrato swells in naturally after 0.35s
+                    let vib_env = ((t - 0.25) / 0.65).clamp(0.0, 1.0);
+                    let vib = 1.0 + vib_depth * vib_env * (TAU * 4.8 * t).sin();
+                    // Subtle opening pitch scoop (authentic bamboo flute attack!)
+                    let scoop = 1.0 - 0.022 * (-t * 14.0).exp();
+                    phase += TAU * f * vib * scoop / sr;
+
+                    rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let white = (((rng >> 33) as f64) / (u32::MAX as f64 / 2.0)) - 1.0;
+                    bp1 += 0.22 * (white - bp1);
+                    bp2 += 0.07 * (bp1 - bp2);
+                    let breath = (bp1 - bp2) * (0.24 + 0.55 * (-t * 7.0).exp());
+
+                    let tone = 0.74 * phase.sin()
+                        + 0.19 * (phase * 2.0).sin()
+                        + 0.06 * (phase * 3.0).sin()
+                        + breath;
+                    let atk = (t / (dur_s * 0.22).min(0.45).max(0.08)).min(1.0);
+                    let rel = ((dur_s - t) / (dur_s * 0.28).min(0.65).max(0.12)).clamp(0.0, 1.0);
+                    let swell = 0.85 + 0.15 * (std::f64::consts::PI * p).sin();
+                    let env = (atk * atk * (3.0 - 2.0 * atk)) * (rel * rel * (3.0 - 2.0 * rel)) * swell;
+                    let v = (tone * env) as f32 * gain;
+                    clip[i] = [v * gl, v * gr];
+                }
+                mix_stereo(&mut buf, (time_s.max(0.0) * sr) as usize, &clip);
+            }
+            AudioCue::Ambient { gain, wind, water } => {
+                // Soft stereo valley breeze + distant misty waterfall murmur
+                let mut rng_l = 0x9E37_79B9_7F4A_7C15u64;
+                let mut rng_r = 0xBF58_476D_1CE4_E5B9u64;
+                let mut wl1 = 0.0f64;
+                let mut wl2 = 0.0f64;
+                let mut wr1 = 0.0f64;
+                let mut wr2 = 0.0f64;
+                let mut fl = 0.0f64;
+                let mut fr = 0.0f64;
+                let fade_in = (2.0 * sr) as usize;
+                let fade_out = (2.5 * sr) as usize;
+                for i in 0..total_samples {
+                    let t = i as f64 / sr;
+                    rng_l = rng_l.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    rng_r = rng_r.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let nl = (((rng_l >> 33) as f64) / (u32::MAX as f64 / 2.0)) - 1.0;
+                    let nr = (((rng_r >> 33) as f64) / (u32::MAX as f64 / 2.0)) - 1.0;
+                    // Swelling mountain wind (low resonant bandpass)
+                    let gust = 0.55 + 0.45 * (TAU * 0.075 * t).sin() * (TAU * 0.031 * t + 1.1).cos();
+                    let wc = 0.012 + 0.018 * gust;
+                    wl1 += wc * (nl - wl1);
+                    wl2 += wc * 0.35 * (wl1 - wl2);
+                    wr1 += wc * (nr - wr1);
+                    wr2 += wc * 0.35 * (wr1 - wr2);
+                    let wind_l = (wl1 - wl2) * (0.65 + 0.65 * gust) * wind as f64;
+                    let wind_r = (wr1 - wr2) * (0.65 + 0.65 * gust) * wind as f64;
+                    // Distant silky waterfall murmur (gentle mid-high pink-ish noise)
+                    fl += 0.11 * (nl - fl);
+                    fr += 0.11 * (nr - fr);
+                    let wat_l = fl * 0.45 * water as f64;
+                    let wat_r = fr * 0.45 * water as f64;
+
+                    let mut env = 1.0f64;
+                    if i < fade_in && fade_in > 0 {
+                        env *= i as f64 / fade_in as f64;
+                    }
+                    if i + fade_out > total_samples && fade_out > 0 {
+                        env *= (total_samples - i) as f64 / fade_out as f64;
+                    }
+                    buf[i][0] += ((wind_l + wat_l) * env) as f32 * gain;
+                    buf[i][1] += ((wind_r + wat_r) * env) as f32 * gain;
+                }
+            }
         }
     }
 

@@ -260,7 +260,13 @@ impl Scene {
         device: ComputeDevice,
     ) -> Result<Vec<u8>, SceneError> {
         let parts = self.collect_render_parts(part_opt)?;
-        crate::pathtrace::render_studio_rgb_with_device(&parts, &self.studio, width, height, samples, mode, device)
+        let mut studio = self.studio.clone();
+        if studio.time_sec == 0.0 {
+            if let Some(t) = self.get_scalar("time") {
+                studio.time_sec = t as f32;
+            }
+        }
+        crate::pathtrace::render_studio_rgb_with_device(&parts, &studio, width, height, samples, mode, device)
             .map_err(SceneError::OpFailed)
     }
 
@@ -287,7 +293,13 @@ impl Scene {
         device: ComputeDevice,
     ) -> Result<Vec<u8>, SceneError> {
         let parts = self.collect_render_parts(part_opt)?;
-        crate::pathtrace::render_studio_png_bytes_with_device(&parts, &self.studio, width, height, samples, mode, device)
+        let mut studio = self.studio.clone();
+        if studio.time_sec == 0.0 {
+            if let Some(t) = self.get_scalar("time") {
+                studio.time_sec = t as f32;
+            }
+        }
+        crate::pathtrace::render_studio_png_bytes_with_device(&parts, &studio, width, height, samples, mode, device)
             .map_err(SceneError::OpFailed)
     }
 
@@ -505,6 +517,13 @@ impl Scene {
                 mesh.faces.len(),
                 self.max_faces_per_part
             )));
+        }
+        if !self.strict_manifold && mesh.faces.len() > 2500 {
+            // Fast path for dense organic/nature meshes when strict CAD manifold auditing is disabled!
+            let inv = MeshInvariants::fast_summary(&mesh);
+            self.parts.insert(name.clone(), Arc::new(mesh));
+            self.last_modified = Some(name);
+            return Ok(inv);
         }
         let mut inv = MeshInvariants::compute(&mesh);
         if inv.boundary_edges == 0 && inv.signed_volume < 0.0 {

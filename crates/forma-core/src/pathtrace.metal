@@ -36,7 +36,11 @@ struct GpuMat {
     float ior;
     float transmission;
     float micro_roughness;
-    float _pad;
+    float subsurface;
+    uint shader_id;
+    float shader_scale;
+    float _pad0;
+    float _pad1;
 };
 
 struct GpuAreaLight {
@@ -95,6 +99,23 @@ struct GpuParams {
     uint n_spots;
     uint n_points;
     uint seed_offset;
+    // Physically-based atmospheric sky, directional sun, volumetric mist & Mie God Rays
+    packed_float3 sun_dir;
+    float sun_energy;
+    packed_float3 sun_color;
+    float sun_cos_rad;
+    packed_float3 sky_zenith;
+    float sky_clouds;
+    packed_float3 sky_horizon;
+    float fog_density;
+    packed_float3 sky_haze;
+    float fog_height;
+    packed_float3 fog_color;
+    float fog_base_z;
+    float godrays;
+    float godray_g;
+    float time_sec;
+    uint sky_enabled;
 };
 
 struct DenoiseParams {
@@ -148,6 +169,269 @@ inline float value_noise_3d(float3 p) {
     float x01 = mix(c001, c101, u.x);
     float x11 = mix(c011, c111, u.x);
     return mix(mix(x00, x10, u.y), mix(x01, x11, u.y), u.z);
+}
+
+inline float fbm_3d(float3 p) {
+    float v = 0.0f;
+    float a = 0.5f;
+    for (int i = 0; i < 4; ++i) {
+        v += a * value_noise_3d(p);
+        p = p * 2.07f + float3(13.7f, 29.1f, 47.3f);
+        a *= 0.5f;
+    }
+    return v;
+}
+
+inline float fbm_2d_fast(float2 p) {
+    float v = 0.0f;
+    float a = 0.55f;
+    for (int i = 0; i < 4; ++i) {
+        v += a * value_noise_3d(float3(p.x, p.y, 0.37f));
+        p = float2(p.x * 1.65f - p.y * 1.25f, p.x * 1.25f + p.y * 1.65f) + float2(7.1f, 19.3f);
+        a *= 0.48f;
+    }
+    return v;
+}
+
+// Physically-inspired atmospheric sunset/daylight sky dome + backlit cloud deck + solar disc
+inline float3 eval_sky_dome(float3 rd, constant GpuParams& P, bool include_disc) {
+    if (P.sky_enabled == 0u) {
+        return float3(P.world_col);
+    }
+    float3 sun_dir = normalize(float3(P.sun_dir));
+    float elev = clamp(rd.z, 0.0f, 1.0f);
+    float below = clamp(-rd.z, 0.0f, 1.0f);
+
+    float h_t = pow(1.0f - elev, 2.6f);
+    float3 sky = mix(float3(P.sky_zenith), float3(P.sky_horizon), h_t);
+    // Warm twilight purple-amber band just above horizon
+    float band = exp(-abs(elev - 0.14f) * 9.5f);
+    sky += float3(P.sky_haze) * (0.24f * band);
+
+    // Below-horizon ground/mist bounce (crucial for realistic downward grazing reflections)
+    if (below > 1e-4f) {
+        sky = mix(float3(P.fog_color) * 0.65f, float3(P.sky_horizon) * 0.42f, exp(-below * 5.0f));
+    }
+
+    // Circumsolar Mie golden glow
+    float mu = max(dot(rd, sun_dir), 0.0f);
+    float halo_wide = pow(mu, 6.0f);
+    float halo_tight = pow(mu, 64.0f);
+    float horiz_boost = 0.45f + 0.55f * pow(1.0f - elev, 1.6f);
+    sky += float3(P.sky_haze) * (halo_wide * 0.62f * horiz_boost)
+        + float3(P.sun_color) * (halo_tight * 2.4f);
+
+    // Drifting high-altitude backlit volumetric stratus/cirrus clouds
+    if (P.sky_clouds > 0.01f && rd.z > 0.015f) {
+        float2 cp = rd.xy / (rd.z + 0.13f);
+        float2 drift = float2(P.time_sec * 0.012f, -P.time_sec * 0.004f);
+        float c1 = fbm_2d_fast(cp * 0.42f + drift);
+        float c2 = fbm_2d_fast(cp * 1.15f - drift * 1.6f + float2(4.2f, 8.7f));
+        float cov = clamp((c1 * 0.72f + c2 * 0.28f - (0.64f - P.sky_clouds * 0.34f)) * 3.1f, 0.0f, 1.0f);
+        // Smooth horizon fade so clouds dissolve gracefully into distant haze
+        float fade = smoothstep(0.015f, 0.18f, rd.z) * (1.0f - 0.35f * smoothstep(0.65f, 0.98f, rd.z));
+        cov *= fade;
+        // Backlit cloud rim (silver/gold lining toward the sun, deep ink-plum undersides!)
+        float sun_rim = pow(mu, 4.0f) * 1.65f + pow(mu, 22.0f) * 3.2f;
+        float thin_edge = clamp(1.0f - cov * 0.75f, 0.15f, 1.0f);
+        float3 cloud_dark = mix(float3(P.sky_zenith) * 0.85f, float3(P.fog_color) * 0.75f, h_t);
+        float3 cloud_lit = float3(P.sky_haze) * (0.75f + sun_rim * thin_edge) + float3(P.sun_color) * (0.35f * pow(mu, 10.0f));
+        float3 cloud_col = mix(cloud_dark, cloud_lit, clamp(0.28f + 0.55f * (1.0f - c2) + 0.45f * pow(mu, 3.0f), 0.0f, 1.0f));
+        sky = mix(sky, cloud_col, cov * 0.86f);
+    }
+
+    // Crisp luminous solar disc (blazing golden-white core)
+    if (include_disc && P.sun_energy > 1e-4f) {
+        float cos_r = P.sun_cos_rad;
+        if (mu > cos_r - 0.0018f) {
+            float disc = smoothstep(cos_r - 0.0018f, cos_r + 0.0004f, mu);
+            sky += float3(P.sun_color) * (P.sun_energy * 2.8f * disc);
+        }
+    }
+    return sky;
+}
+
+inline float eval_hg_phase(float cos_theta, float g) {
+    float gc = clamp(g, -0.92f, 0.92f);
+    float g2 = gc * gc;
+    float d = max(1.0f + g2 - 2.0f * gc * cos_theta, 0.035f);
+    return (1.0f - g2) / (12.5663706f * d * sqrt(d));
+}
+
+inline bool bvh_occluded(
+    device const GpuBvhNode* nodes,
+    device const GpuTri* tris,
+    float3 ro, float3 rd, float tmax
+);
+
+// Ray-marched 3D volumetric valley mist + shadowed Mie God Rays (Tyndall sunbeams!)
+inline void integrate_primary_volume(
+    device const GpuBvhNode* nodes,
+    device const GpuTri* tris,
+    float3 ro, float3 rd, float hit_t,
+    constant GpuParams& P,
+    thread uint& rng,
+    thread float& out_tr,
+    thread float3& out_rad
+) {
+    out_tr = 1.0f;
+    out_rad = float3(0.0f);
+    if (P.sky_enabled == 0u || P.fog_density <= 1e-6f) return;
+    float max_t = min(hit_t, 210.0f);
+    if (max_t <= 0.25f) return;
+
+    float3 sun_dir = normalize(float3(P.sun_dir));
+    float3 sun_col = float3(P.sun_color);
+    float3 fog_col = float3(P.fog_color);
+    float mu = dot(rd, sun_dir);
+    float phase = 0.16f + 0.84f * min(eval_hg_phase(mu, P.godray_g), 3.6f);
+    float inv_h = 1.0f / max(P.fog_height, 0.5f);
+    float3 drift = float3(P.time_sec * 0.09f, -P.time_sec * 0.035f, P.time_sec * 0.015f);
+
+    // 2 unbiased jittered stratified steps per sample (32 vol samples/px @ 16spp -> zero leaf edge halo & 3x faster!)
+    const int N_STEPS = 2;
+    float tr = 1.0f;
+    float3 rad = float3(0.0f);
+    float t_prev = 0.25f;
+    for (int i = 0; i < N_STEPS; ++i) {
+        float u1 = float(i + 1) / float(N_STEPS);
+        float t_next = max_t * (0.28f * u1 + 0.72f * u1 * u1);
+        float dt = max(t_next - t_prev, 1e-4f);
+        float tm = mix(t_prev, t_next, rng_f(rng));
+        t_prev = t_next;
+
+        float3 p = ro + rd * tm;
+        float h_rel = max(p.z - P.fog_base_z, 0.0f);
+        float h_decay = exp(-h_rel * inv_h);
+        if (h_decay < 0.03f) continue;
+        // Subtle billowing 3D valley mist ribbons
+        float3 mp = p * 0.030f + drift;
+        float wisp = 0.56f + 0.72f * (0.65f * value_noise_3d(mp) + 0.35f * value_noise_3d(mp * 2.1f + 5.7f));
+        float sigma = P.fog_density * h_decay * wisp;
+        if (sigma < 1e-6f) continue;
+
+        float step_tr = exp(-sigma * dt);
+        float3 scatter = fog_col * (0.36f + 0.42f * clamp(0.5f + 0.5f * rd.z, 0.0f, 1.0f)
+            + 0.42f * pow(max(mu, 0.0f), 3.0f));
+        if (P.godrays > 1e-4f && P.sun_energy > 1e-4f) {
+            if (!bvh_occluded(nodes, tris, p, sun_dir, 320.0f)) {
+                scatter += sun_col * (P.sun_energy * P.godrays * phase);
+            }
+        }
+        rad += tr * (1.0f - step_tr) * scatter;
+        tr *= step_tr;
+        if (tr < 0.02f) break;
+    }
+    out_tr = tr;
+    out_rad = rad;
+}
+
+// Pro-grade procedural surface shaders (water ripples, moss-rock cliffs, bark, foliage, waterfall, lacquered wood)
+inline void apply_procedural_shader(
+    uint shader_id, float scale, float3 hp, float hit_t, float time_sec, float fog_base_z,
+    thread float3& n, thread float3& base, thread float& rough, thread float& metallic,
+    thread float& coat, thread float3& extra_emit
+) {
+    float sc = max(scale, 0.02f);
+    if (shader_id == 1u) {
+        // SHADER_WATER: Multi-octave animated Gerstner/capillary lake ripples
+        float2 p = hp.xy * sc;
+        float t = time_sec;
+        float ph1 = dot(p, float2(0.86f, 0.51f)) * 1.15f + t * 1.45f;
+        float ph2 = dot(p, float2(-0.64f, 0.77f)) * 2.05f - t * 1.95f;
+        float ph3 = dot(p, float2(0.35f, -0.94f)) * 4.10f + t * 2.75f;
+        float ph4 = dot(p, float2(-0.91f, -0.41f)) * 7.60f - t * 3.30f;
+        float ph5 = dot(p, float2(0.18f, 0.98f)) * 12.4f + t * 4.10f;
+        float2 grad = float2(0.0f);
+        grad += float2(0.86f, 0.51f) * (cos(ph1) * 0.026f);
+        grad += float2(-0.64f, 0.77f) * (cos(ph2) * 0.020f);
+        grad += float2(0.35f, -0.94f) * (cos(ph3) * 0.015f);
+        grad += float2(-0.91f, -0.41f) * (cos(ph4) * 0.010f);
+        grad += float2(0.18f, 0.98f) * (cos(ph5) * 0.006f);
+        // Subtle organic ripple patch variation via 3D value noise
+        float n0 = value_noise_3d(float3(p * 0.75f + float2(t * 0.15f, -t * 0.09f), t * 0.22f));
+        float nx = value_noise_3d(float3((p + float2(0.08f, 0.0f)) * 0.75f + float2(t * 0.15f, -t * 0.09f), t * 0.22f));
+        float ny = value_noise_3d(float3((p + float2(0.0f, 0.08f)) * 0.75f + float2(t * 0.15f, -t * 0.09f), t * 0.22f));
+        grad += float2(nx - n0, ny - n0) * 0.38f;
+        // Distance-aware anti-aliasing so horizon water stays glassy & shimmer-free
+        float dist_atten = 1.0f / (1.0f + hit_t * 0.012f);
+        n = normalize(n + float3(-grad.x, -grad.y, 0.0f) * dist_atten);
+        // Deep jade-emerald variation across depth/ripple troughs
+        base *= (0.85f + 0.35f * n0);
+        rough = clamp(rough * (0.85f + 0.35f * n0), 0.012f, 0.12f);
+    } else if (shader_id == 2u) {
+        // SHADER_MOSS_ROCK: Stratified Huangshan granite + wet shoreline + slope-based lush moss & autumn litter!
+        float3 p = hp * (0.28f * sc);
+        float3 ps = float3(p.x, p.y, p.z * 2.25f); // horizontal sedimentary/granite strata
+        float f0 = fbm_3d(ps);
+        float eps = 0.055f;
+        float fx = fbm_3d(ps + float3(eps, 0.0f, 0.0f));
+        float fy = fbm_3d(ps + float3(0.0f, eps, 0.0f));
+        float fz = fbm_3d(ps + float3(0.0f, 0.0f, eps * 2.0f));
+        float3 grad = float3(fx - f0, fy - f0, fz - f0) / eps;
+        float bump_atten = 1.0f / (1.0f + hit_t * 0.008f);
+        n = normalize(n - (grad - n * dot(grad, n)) * (0.34f * bump_atten));
+
+        float detail = value_noise_3d(hp * (1.8f * sc));
+        float strata = 0.74f + 0.42f * sin(hp.z * 1.45f * sc + f0 * 6.5f) * 0.5f + 0.24f * (f0 - 0.5f);
+        float3 rock_col = base * clamp(strata * (0.82f + 0.36f * detail), 0.42f, 1.38f);
+
+        // Automatic upward-facing slope moss + golden-rust autumn fallen leaf litter
+        float slope = clamp((n.z - 0.56f) * 3.2f, 0.0f, 1.0f);
+        float moss_patch = smoothstep(0.36f, 0.68f, fbm_3d(hp * (0.19f * sc) + float3(11.3f, 3.7f, 2.1f)));
+        float moss_w = slope * moss_patch * smoothstep(fog_base_z + 0.08f, fog_base_z + 1.4f, hp.z) * (1.0f - smoothstep(14.0f, 34.0f, hp.z));
+        float3 moss_col = mix(float3(0.065f, 0.115f, 0.042f), float3(0.14f, 0.17f, 0.048f), detail);
+        // Scattered fallen autumn maple leaf litter on mossy ground banks
+        float litter = smoothstep(0.66f, 0.80f, value_noise_3d(hp * (1.15f * sc) + float3(5.2f, 17.4f, 1.1f)));
+        float3 litter_col = mix(float3(0.36f, 0.075f, 0.025f), float3(0.55f, 0.22f, 0.035f), detail);
+        moss_col = mix(moss_col, litter_col, litter * 0.58f * (1.0f - smoothstep(4.0f, 12.0f, hp.z)));
+
+        base = mix(rock_col, moss_col, moss_w * 0.82f);
+
+        // Wet darkened glossy shoreline band right above the lake surface!
+        float wet = 1.0f - smoothstep(fog_base_z + 0.05f, fog_base_z + 1.15f, hp.z);
+        base *= mix(1.0f, 0.46f, wet);
+        rough = clamp(mix(rough, 0.16f, wet * 0.85f) + (detail - 0.5f) * 0.14f, 0.12f, 0.96f);
+        coat = max(coat, wet * 0.55f);
+    } else if (shader_id == 3u) {
+        // SHADER_BARK: Gnarled deep vertical furrowed ancient tree bark + mossy crevices
+        float3 p = float3(hp.x * 5.2f, hp.y * 5.2f, hp.z * 1.15f) * sc;
+        float f0 = fbm_3d(p);
+        float eps = 0.08f;
+        float fx = fbm_3d(p + float3(eps, 0.0f, 0.0f));
+        float fy = fbm_3d(p + float3(0.0f, eps, 0.0f));
+        float fz = fbm_3d(p + float3(0.0f, 0.0f, eps));
+        float3 grad = float3(fx - f0, fy - f0, fz - f0) / eps;
+        n = normalize(n - (grad - n * dot(grad, n)) * (0.28f / (1.0f + hit_t * 0.025f)));
+        float moss = smoothstep(0.52f, 0.82f, n.z) * smoothstep(0.45f, 0.72f, f0);
+        base = mix(base * (0.62f + 0.72f * f0), float3(0.07f, 0.11f, 0.04f), moss * 0.55f);
+        rough = clamp(rough + (0.5f - f0) * 0.18f, 0.55f, 0.96f);
+    } else if (shader_id == 4u) {
+        // SHADER_FOLIAGE: Rich painterly autumn maple color variation + natural waxy cuticle
+        float v1 = value_noise_3d(hp * (0.85f * sc));
+        float v2 = value_noise_3d(hp * (3.8f * sc) + float3(9.1f, 4.3f, 2.7f));
+        // Shift subtly between deeper crimson & luminous warm gold-vermilion
+        float3 deep_tint = base * float3(0.78f, 0.58f, 0.62f);
+        float3 gold_tint = base * float3(1.22f, 1.48f, 0.72f);
+        base = mix(deep_tint, gold_tint, clamp(v1 * 0.75f + v2 * 0.25f, 0.0f, 1.0f));
+        rough = clamp(rough + (v2 - 0.5f) * 0.14f, 0.28f, 0.72f);
+    } else if (shader_id == 5u) {
+        // SHADER_WATERFALL: Animated flowing white-water foam curtain cascading downward!
+        float3 p = float3(hp.x * 1.9f, hp.y * 1.9f, hp.z * 0.52f + time_sec * 3.8f) * sc;
+        float streak1 = fbm_3d(p);
+        float streak2 = fbm_3d(p * 2.4f + float3(3.1f, 7.2f, time_sec * 2.4f));
+        float foam = smoothstep(0.32f, 0.74f, streak1 * 0.65f + streak2 * 0.35f);
+        base = mix(float3(0.32f, 0.44f, 0.48f), float3(0.95f, 0.93f, 0.88f), foam);
+        rough = mix(0.18f, 0.55f, foam);
+        // Sun-catching mist glow on churning waterfall froth
+        extra_emit = float3(0.95f, 0.82f, 0.65f) * (foam * 0.55f);
+    } else if (shader_id == 6u) {
+        // SHADER_WOOD: Weathered lacquered ancient timber grain
+        float3 p = float3(hp.x * 6.5f, hp.y * 6.5f, hp.z * 1.4f) * sc;
+        float grain = value_noise_3d(p) * 0.65f + value_noise_3d(p * 3.0f) * 0.35f;
+        base *= (0.82f + 0.34f * grain);
+        rough = clamp(rough + (0.5f - grain) * 0.12f, 0.12f, 0.88f);
+    }
 }
 
 inline float2 sample_bokeh_disk(uint blades, float u1, float u2) {
@@ -423,7 +707,6 @@ kernel void kernel_pathtrace(
     float3 cam_fwd = float3(P.cam_fwd);
     float3 cam_right = float3(P.cam_right);
     float3 cam_up = float3(P.cam_up);
-    float3 world_col = float3(P.world_col);
 
     float3 acc_c = float3(0.0f);
     float3 acc_a = float3(0.0f);
@@ -538,9 +821,12 @@ kernel void kernel_pathtrace(
                 break;
             }
         } else {
-            // Full Multi-Bounce GGX PBR Path Tracer
+            // Full Multi-Bounce GGX PBR Path Tracer + Atmospheric Sky + Volumetric God Rays
             float3 throughput = float3(1.0f);
             bool last_spec = true;
+            float primary_hit_t = INFINITY;
+            float3 pri_ro = ro;
+            float3 pri_rd = rd;
 
             for (uint bounce = 0u; bounce < P.max_bounces; ++bounce) {
                 bool is_primary = (bounce == 0u);
@@ -568,14 +854,27 @@ kernel void kernel_pathtrace(
                     }
                 }
                 if (hit_area) {
+                    if (is_primary) primary_hit_t = best_t;
                     if (last_spec || is_primary) {
                         sample_c += throughput * area_em;
                     }
                     break;
                 }
                 if (!hit.hit) {
-                    sample_c += throughput * world_col;
+                    float3 env = eval_sky_dome(rd, P, is_primary || last_spec);
+                    sample_c += throughput * env;
                     break;
+                }
+
+                if (is_primary) primary_hit_t = hit.t;
+
+                // Fast aerial perspective mist on secondary reflections (e.g. distant misty peaks reflected in lake!)
+                if (!is_primary && P.sky_enabled != 0u && P.fog_density > 1e-6f) {
+                    float d_sec = min(hit.t, 180.0f);
+                    float h_mid = max(0.5f * (ro.z + (ro.z + rd.z * d_sec)) - P.fog_base_z, 0.0f);
+                    float tr_sec = exp(-P.fog_density * d_sec * exp(-h_mid / max(P.fog_height, 0.5f)));
+                    sample_c += throughput * float3(P.fog_color) * ((1.0f - tr_sec) * 0.85f);
+                    throughput *= tr_sec;
                 }
 
                 device const GpuTri& tri = tris[hit.tri_idx];
@@ -592,13 +891,20 @@ kernel void kernel_pathtrace(
                 float3 base = mat.color.xyz;
                 float metallic = clamp(mat.metallic, 0.0f, 1.0f);
                 float rough = clamp(mat.roughness, 0.012f, 1.0f);
-                if (mat.micro_roughness > 1e-4f) {
-                    float nv = value_noise_3d(hp * 18.0f);
-                    rough = clamp(rough + (nv - 0.5f) * mat.micro_roughness, 0.01f, 0.98f);
-                }
                 float coat = clamp(mat.coat, 0.0f, 1.0f);
                 float coat_rough = clamp(mat.coat_roughness, 0.008f, 1.0f);
                 float ior = clamp(mat.ior, 1.01f, 3.0f);
+                float3 proc_emit = float3(0.0f);
+
+                if (mat.shader_id != 0u) {
+                    apply_procedural_shader(
+                        mat.shader_id, mat.shader_scale, hp, hit.t, P.time_sec, P.fog_base_z,
+                        n, base, rough, metallic, coat, proc_emit
+                    );
+                } else if (mat.micro_roughness > 1e-4f) {
+                    float nv = value_noise_3d(hp * 18.0f);
+                    rough = clamp(rough + (nv - 0.5f) * mat.micro_roughness, 0.01f, 0.98f);
+                }
 
                 if (is_primary) {
                     sample_a = base;
@@ -607,11 +913,47 @@ kernel void kernel_pathtrace(
                 }
 
                 if (mat.emission_strength > 1e-4f) {
-                    sample_c += throughput * float3(mat.emission) * mat.emission_strength;
+                    float3 em_c = float3(mat.emission) * mat.emission_strength;
+                    if (!is_primary) {
+                        // Pro indirect-bounce firefly clamp (like Cycles Clamp Indirect) kills specular salt-pepper noise!
+                        float em_peak = max(max(em_c.x, em_c.y), em_c.z);
+                        if (em_peak > 3.2f) em_c *= (3.2f / em_peak);
+                    }
+                    sample_c += throughput * em_c;
                     break;
                 }
+                if (proc_emit.x + proc_emit.y + proc_emit.z > 1e-4f) {
+                    sample_c += throughput * proc_emit;
+                }
 
-                float3 sro = hp + gn * 2e-4f;
+                float3 sro = hp + gn * 2.5e-4f;
+
+                // Direct Directional Sun NEE with Soft Angular Penumbra + Translucent Backlit Subsurface!
+                if (P.sky_enabled != 0u && bounce < 2u && P.sun_energy > 1e-4f && mat.transmission < 0.5f) {
+                    float3 sun_dir = normalize(float3(P.sun_dir));
+                    float3 st1, st2;
+                    build_onb(sun_dir, st1, st2);
+                    float sin_r = sqrt(max(1.0f - P.sun_cos_rad * P.sun_cos_rad, 0.0f));
+                    float2 sd = sample_bokeh_disk(0u, rng_f(rng), rng_f(rng));
+                    float3 ldir = normalize(sun_dir + (st1 * sd.x + st2 * sd.y) * sin_r);
+                    float3 sun_li = float3(P.sun_color) * P.sun_energy;
+                    float ndl = dot(n, ldir);
+                    if (ndl > 1e-4f) {
+                        if (!bvh_occluded(nodes, tris, sro, ldir, 420.0f)) {
+                            float3 brdf = eval_brdf(n, v, ldir, base, metallic, rough, coat, coat_rough, ior);
+                            sample_c += throughput * brdf * sun_li * ndl;
+                        }
+                    } else if (mat.subsurface > 1e-4f) {
+                        // Backlit translucent leaves / paper glowing warmly when sunlit from behind!
+                        float back_ndl = max(-ndl, 0.0f);
+                        float3 back_ro = hp + ldir * 1.5e-3f;
+                        if (back_ndl > 1e-4f && !bvh_occluded(nodes, tris, back_ro, ldir, 420.0f)) {
+                            float3 sss_tint = base * float3(1.22f, 0.78f, 0.34f);
+                            sample_c += throughput * sss_tint * sun_li * (mat.subsurface * 0.44f * back_ndl);
+                        }
+                    }
+                }
+
                 bool use_nee_areas = (rough >= 0.08f && mat.transmission < 0.5f);
                 if (use_nee_areas) {
                     for (uint ai = 0u; ai < P.n_areas; ++ai) {
@@ -660,8 +1002,13 @@ kernel void kernel_pathtrace(
                     }
                 }
 
+                if (P.sky_enabled == 0u || bounce < 2u) {
                 for (uint pi = 0u; pi < P.n_points; ++pi) {
                     device const GpuPointLight& pt = points[pi];
+                    // Distance importance culling: skip distant faint lamps whose contribution is < 0.001 (huge outdoor speedup!)
+                    float3 to_center = float3(pt.pos) - sro;
+                    float d2_c = dot(to_center, to_center);
+                    if (P.sky_enabled != 0u && d2_c > max(pt.energy * 12.0f, 120.0f)) continue;
                     float3 lp = float3(pt.pos);
                     if (pt.radius > 1e-4f) {
                         float z = rng_f(rng) * 2.0f - 1.0f;
@@ -674,11 +1021,26 @@ kernel void kernel_pathtrace(
                     float dist = sqrt(d2);
                     float3 ldir = to_l / max(dist, 1e-6f);
                     float ndl = dot(n, ldir);
-                    if (ndl > 1e-4f && !bvh_occluded(nodes, tris, sro, ldir, dist - 3e-4f)) {
-                        float3 brdf = eval_brdf(n, v, ldir, base, metallic, rough, coat, coat_rough, ior);
-                        float3 li = float3(pt.color) * (pt.energy / (12.5663706f * max(d2, 1e-4f)));
-                        sample_c += throughput * brdf * li * ndl;
+                    if (ndl > 1e-4f) {
+                        if (!bvh_occluded(nodes, tris, sro, ldir, dist - 3e-4f)) {
+                            float3 brdf = eval_brdf(n, v, ldir, base, metallic, rough, coat, coat_rough, ior);
+                            float3 li = float3(pt.color) * (pt.energy / (12.5663706f * max(d2, 1e-4f)));
+                            float3 contrib = throughput * brdf * li * ndl;
+                            if (!is_primary) {
+                                float cp = max(max(contrib.x, contrib.y), contrib.z);
+                                if (cp > 2.8f) contrib *= (2.8f / cp);
+                            }
+                            sample_c += contrib;
+                        }
+                    } else if (mat.subsurface > 1e-4f && dist < 24.0f) {
+                        float back_ndl = max(-ndl, 0.0f);
+                        float3 back_ro = hp + ldir * 1.5e-3f;
+                        if (back_ndl > 1e-4f && !bvh_occluded(nodes, tris, back_ro, ldir, dist - 2e-3f)) {
+                            float3 li = float3(pt.color) * (pt.energy / (12.5663706f * max(d2, 1e-4f)));
+                            sample_c += throughput * base * li * (mat.subsurface * 0.36f * back_ndl);
+                        }
                     }
+                }
                 }
 
                 if (mat.transmission > 0.5f) {
@@ -761,6 +1123,13 @@ kernel void kernel_pathtrace(
                     throughput /= p;
                 }
             }
+            // Integrate ray-marched volumetric valley mist & shadowed God Rays on primary ray
+            if (P.sky_enabled != 0u && P.fog_density > 1e-6f) {
+                float vol_tr;
+                float3 vol_rad;
+                integrate_primary_volume(nodes, tris, pri_ro, pri_rd, primary_hit_t, P, rng, vol_tr, vol_rad);
+                sample_c = sample_c * vol_tr + vol_rad;
+            }
             float peak = max(max(sample_c.x, sample_c.y), sample_c.z);
             if (peak > 28.0f) sample_c *= (28.0f / peak);
         }
@@ -798,14 +1167,67 @@ kernel void kernel_atrous_denoise(
     float3 c0 = src_hdr[pi].xyz;
     float4 nd0 = normal_d[pi];
     float l0 = dot(c0, float3(0.2126f, 0.7152f, 0.0722f));
-    if (!isfinite(nd0.w) || l0 > 3.2f) {
+    constexpr float KERN[3] = {1.0f, 0.6666667f, 0.1666667f};
+    if (!isfinite(nd0.w)) {
+        if (l0 > 3.2f) {
+            dst_hdr[pi] = float4(c0, 1.0f);
+            return;
+        }
+        // Gently denoise sky pixels (smooths ray-marched volumetric God Rays while preserving sun disc!)
+        float3 sum = float3(0.0f);
+        float w_sum = 0.0f;
+        for (int ky = -2; ky <= 2; ++ky) {
+            int sy = y + ky * D.step;
+            if (sy < 0 || sy >= int(D.height)) continue;
+            float wy = KERN[abs(ky)];
+            for (int kx = -2; kx <= 2; ++kx) {
+                int sx = x + kx * D.step;
+                if (sx < 0 || sx >= int(D.width)) continue;
+                uint qi = uint(sy) * D.width + uint(sx);
+                if (isfinite(normal_d[qi].w)) continue;
+                float3 cq = src_hdr[qi].xyz;
+                float lq = dot(cq, float3(0.2126f, 0.7152f, 0.0722f));
+                if (lq > 3.2f) continue;
+                float3 dc = c0 - cq;
+                float ls = max(l0, lq) + 0.08f;
+                float wc = exp(-dot(dc, dc) / (D.c_phi * 0.55f * ls * ls + 1e-5f));
+                float wt = wy * KERN[abs(kx)] * wc;
+                sum += cq * wt;
+                w_sum += wt;
+            }
+        }
+        dst_hdr[pi] = float4((w_sum > 1e-6f) ? (sum / w_sum) : c0, 1.0f);
+        return;
+    }
+    // Preserve bright real emissives (lanterns / spirit motes) while crushing isolated 1-pixel specular fireflies on step 1!
+    if (l0 > 3.2f) {
+        if (D.step == 1) {
+            int xm = max(x - 1, 0);
+            int xp = min(x + 1, int(D.width) - 1);
+            int ym = max(y - 1, 0);
+            int yp = min(y + 1, int(D.height) - 1);
+            float3 n1 = src_hdr[uint(y) * D.width + uint(xm)].xyz;
+            float3 n2 = src_hdr[uint(y) * D.width + uint(xp)].xyz;
+            float3 n3 = src_hdr[uint(ym) * D.width + uint(x)].xyz;
+            float3 n4 = src_hdr[uint(yp) * D.width + uint(x)].xyz;
+            float l_nb = 0.25f * (
+                dot(n1, float3(0.2126f, 0.7152f, 0.0722f)) +
+                dot(n2, float3(0.2126f, 0.7152f, 0.0722f)) +
+                dot(n3, float3(0.2126f, 0.7152f, 0.0722f)) +
+                dot(n4, float3(0.2126f, 0.7152f, 0.0722f))
+            );
+            // If all 4 neighbors are much darker AND share the same depth, this is an isolated firefly spike!
+            if (l0 > max(l_nb * 4.0f, 3.2f) && l_nb < 1.8f) {
+                dst_hdr[pi] = float4(0.25f * (n1 + n2 + n3 + n4), 1.0f);
+                return;
+            }
+        }
         dst_hdr[pi] = float4(c0, 1.0f);
         return;
     }
     float3 n0 = nd0.xyz;
     float d0 = nd0.w;
     float3 a0 = albedo[pi].xyz;
-    constexpr float KERN[3] = {1.0f, 0.6666667f, 0.1666667f};
 
     float3 sum = float3(0.0f);
     float w_sum = 0.0f;

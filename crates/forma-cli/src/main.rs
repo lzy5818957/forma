@@ -13,7 +13,7 @@ use forma_core::pathtrace::active_compute_backend;
 use forma_core::postfx::{compose_laser_wipe, draw_hud_badge};
 use forma_core::video::{encode_jpeg_rgb, write_video};
 use forma_core::{ComputeDevice, RenderMode, Scene, Unit};
-use forma_lang::{eval_script, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
+use forma_lang::{eval_script, eval_script_fast, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process;
@@ -493,7 +493,12 @@ fn main() {
                 scene.unit = u;
             }
             inject_time_vars(&mut scene, f, total, fps);
-            if let Err(e) = eval_script(&mut scene, dialect, &src) {
+            let eval_res = if strict {
+                eval_script(&mut scene, dialect, &src).map(|_| ())
+            } else {
+                eval_script_fast(&mut scene, dialect, &src)
+            };
+            if let Err(e) = eval_res {
                 eprintln!("ERR: frame {f}: {e}");
                 process::exit(1);
             }
@@ -666,7 +671,19 @@ fn main() {
         inject_time_vars(&mut scene, single_frame, total_frames_opt.unwrap_or(single_frame), fps);
     }
 
-    match eval_script(&mut scene, dialect, &src) {
+    let eval_res = if !strict && !as_json && render_path.is_some() && out_path.is_none() && draw_path.is_none() {
+        eval_script_fast(&mut scene, dialect, &src).map(|()| forma_core::Observation {
+            ok: true,
+            elapsed_ms: 0.0,
+            parts: std::collections::BTreeMap::new(),
+            diff: String::new(),
+            warnings: Vec::new(),
+            text: format!("OK (fast render eval, parts={})", scene.part_names().len()),
+        })
+    } else {
+        eval_script(&mut scene, dialect, &src)
+    };
+    match eval_res {
         Ok(obs) => {
             if force_no_denoise {
                 scene.studio.post.denoise = false;

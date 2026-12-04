@@ -775,6 +775,8 @@ struct PreparedScene {
     cam: StudioCamera,
     world_col: F3,
     world_str: f32,
+    sky: crate::studio::SkyConfig,
+    time_sec: f32,
 }
 
 fn prepare_scene(parts: &[(&str, &PolyMesh)], studio: &StudioConfig) -> Result<PreparedScene, String> {
@@ -888,7 +890,7 @@ fn prepare_scene(parts: &[(&str, &PolyMesh)], studio: &StudioConfig) -> Result<P
     let mut spots = Vec::new();
     let mut points = Vec::new();
 
-    if studio.lights.is_empty() {
+    if studio.lights.is_empty() && !studio.sky.enabled {
         // Default Cartier/Jewelry Obsidian Studio Softbox Rig
         let s = span;
         areas.push(AreaCard::from_light(
@@ -985,7 +987,32 @@ fn prepare_scene(parts: &[(&str, &PolyMesh)], studio: &StudioConfig) -> Result<P
         cam,
         world_col: F3(studio.world_color[0], studio.world_color[1], studio.world_color[2]),
         world_str: studio.world_strength,
+        sky: studio.sky.clone(),
+        time_sec: studio.time_sec,
     })
+}
+
+fn eval_cpu_sky(sc: &PreparedScene, rd: F3, include_disc: bool) -> F3 {
+    if !sc.sky.enabled {
+        return sc.world_col.mul(sc.world_str);
+    }
+    let sun_dir = F3::from_vec3(sc.sky.sun_dir).norm();
+    let elev = rd.2.clamp(0.0, 1.0);
+    let h_t = (1.0 - elev).powf(2.6);
+    let zen = F3(sc.sky.zenith[0], sc.sky.zenith[1], sc.sky.zenith[2]);
+    let hor = F3(sc.sky.horizon[0], sc.sky.horizon[1], sc.sky.horizon[2]);
+    let haze = F3(sc.sky.haze[0], sc.sky.haze[1], sc.sky.haze[2]);
+    let sun_col = F3(sc.sky.sun_color[0], sc.sky.sun_color[1], sc.sky.sun_color[2]);
+    let mut sky = zen.mul(1.0 - h_t).add(hor.mul(h_t));
+    let mu = rd.dot(sun_dir).max(0.0);
+    sky = sky.add(haze.mul(mu.powf(6.0) * 0.62)).add(sun_col.mul(mu.powf(64.0) * 2.4));
+    if include_disc && sc.sky.sun_energy > 1e-4 {
+        let cos_r = sc.sky.sun_radius_deg.clamp(0.1, 15.0).to_radians().cos();
+        if mu > cos_r {
+            sky = sky.add(sun_col.mul(sc.sky.sun_energy * 2.8));
+        }
+    }
+    sky
 }
 
 fn trace_pbr(
@@ -1025,7 +1052,7 @@ fn trace_pbr(
         }
 
         let Some(hit) = hit_opt else {
-            radiance = radiance.add(throughput.mul3(sc.world_col.mul(sc.world_str)));
+            radiance = radiance.add(throughput.mul3(eval_cpu_sky(sc, rd, is_primary || last_was_specular)));
             break;
         };
 
@@ -1069,6 +1096,24 @@ fn trace_pbr(
         }
 
         let shadow_ro = hit_p.add(gn.mul(2e-4));
+
+        // Direct Directional Sun NEE (CPU parity)
+        if sc.sky.enabled && sc.sky.sun_energy > 1e-4 && mat.transmission < 0.5 {
+            let sun_dir = F3::from_vec3(sc.sky.sun_dir).norm();
+            let sun_li = F3(sc.sky.sun_color[0], sc.sky.sun_color[1], sc.sky.sun_color[2]).mul(sc.sky.sun_energy);
+            let ndl = n.dot(sun_dir);
+            if ndl > 1e-4 {
+                if !sc.bvh.occluded(shadow_ro, sun_dir, 420.0) {
+                    let brdf = eval_brdf(n, v, sun_dir, base, metallic, rough, coat, coat_rough, ior);
+                    radiance = radiance.add(throughput.mul3(brdf.mul3(sun_li).mul(ndl)));
+                }
+            } else if mat.subsurface > 1e-4 {
+                let back_ndl = (-ndl).max(0.0);
+                if !sc.bvh.occluded(hit_p.add(sun_dir.mul(1.5e-3)), sun_dir, 420.0) {
+                    radiance = radiance.add(throughput.mul3(base.mul3(sun_li).mul(mat.subsurface * 0.42 * back_ndl)));
+                }
+            }
+        }
 
         // Direct light Next-Event Estimation (NEE) for diffuse & glossy-rough surfaces
         let use_nee_areas = rough >= 0.08 && mat.transmission < 0.5;
@@ -1440,7 +1485,7 @@ pub fn render_studio_rgb_with_device(
     let blades = prepared.cam.blades;
 
     let max_bounces = match mode {
-        RenderMode::Pbr => 7,
+        RenderMode::Pbr => if prepared.sky.enabled { 3 } else { 7 },
         RenderMode::Clay => 1,
         RenderMode::Wireframe => 2,
     };
@@ -1524,7 +1569,11 @@ pub fn render_studio_rgb_with_device(
                 ior: m.ior,
                 transmission: m.transmission,
                 micro_roughness: m.micro_roughness,
-                _pad: 0.0,
+                subsurface: m.subsurface,
+                shader_id: m.shader,
+                shader_scale: m.shader_scale,
+                _pad0: 0.0,
+                _pad1: 0.0,
             })
             .collect();
         let gpu_areas: Vec<GpuAreaLight> = prepared
@@ -1576,6 +1625,8 @@ pub fn render_studio_rgb_with_device(
             RenderMode::Wireframe => 2,
         };
         let ao_dist = ((prepared.cam.pos - prepared.cam.target).len() as f32) * 0.14;
+        let sun_dir = F3::from_vec3(prepared.sky.sun_dir).norm();
+        let sun_cos_rad = prepared.sky.sun_radius_deg.clamp(0.1, 15.0).to_radians().cos();
         let gpu_params = GpuParams {
             cam_pos: cam_pos.to_arr(),
             half_w,
@@ -1599,6 +1650,22 @@ pub fn render_studio_rgb_with_device(
             n_spots: gpu_spots.len() as u32,
             n_points: gpu_points.len() as u32,
             seed_offset: 1803,
+            sun_dir: sun_dir.to_arr(),
+            sun_energy: prepared.sky.sun_energy,
+            sun_color: prepared.sky.sun_color,
+            sun_cos_rad,
+            sky_zenith: prepared.sky.zenith,
+            sky_clouds: prepared.sky.clouds,
+            sky_horizon: prepared.sky.horizon,
+            fog_density: prepared.sky.fog_density,
+            sky_haze: prepared.sky.haze,
+            fog_height: prepared.sky.fog_height,
+            fog_color: prepared.sky.fog_color,
+            fog_base_z: prepared.sky.fog_base_z,
+            godrays: prepared.sky.godrays,
+            godray_g: prepared.sky.godray_g,
+            time_sec: prepared.time_sec,
+            sky_enabled: if prepared.sky.enabled { 1 } else { 0 },
         };
 
         match render_metal_gpu_rgb(

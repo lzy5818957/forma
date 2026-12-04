@@ -1,0 +1,479 @@
+# ==============================================================================
+# AUTUMN SANCTUARY ("秋谷古亭") — 60-Second Black-Myth Oriental Mythic Cinematic
+# 100% Pure Forma-Pipe | 1.9 MB Zero-Dependency Pure-Rust + Apple Metal GPU
+# 1920x1080 @ 24fps (1,440 frames = 60.0s)
+# ==============================================================================
+
+units("m")
+
+# ------------------------------------------------------------------------------
+# 1. ATMOSPHERIC GOLDEN-HOUR SUNSET SKY & VOLUMETRIC GOD RAYS (冷雾暖光 · 丁达尔金光)
+# ------------------------------------------------------------------------------
+# Subtle golden-hour sunset descent across the 60s voyage
+sun_z = lerp(0.215, 0.155, t)
+sun_x = lerp(0.115, 0.085, t)
+sky(
+    enabled=true,
+    sun_dir=(sun_x, 0.972, sun_z),
+    sun_color=(1.0, 0.58, 0.21),
+    sun_energy=10.2,
+    sun_radius=1.8,
+    zenith=(0.026, 0.052, 0.148),
+    horizon=(0.90, 0.36, 0.13),
+    haze=(1.0, 0.54, 0.18),
+    clouds=0.56,
+    fog_density=0.0036,
+    fog_height=20.0,
+    fog_base_z=0.0,
+    fog_color=(0.11, 0.14, 0.22),
+    godrays=0.48,
+    godray_g=0.78,
+    time=time
+)
+
+# ------------------------------------------------------------------------------
+# 2. VALLEY TERRAIN, MIRROR JADE LAKE & CRAGGY KARST MOUNTAIN RANGE
+# ------------------------------------------------------------------------------
+valley = terrain(180, 180, height=34.0, segs=72, seed=42, style="valley", lake_r=20.0)
+    | move(0.0, 12.0, 0.0)
+    | mat("valley_granite", color=(0.13, 0.135, 0.145), metallic=0.0, roughness=0.85, shader="moss_rock", shader_scale=0.85)
+
+# Vast animated rippling dark jade mirror lake (top surface at z = 0.0)
+lake = box(220.0, 220.0, 0.20)
+    | move(0.0, 22.0, -0.10)
+    | mat("jade_lake", color=(0.010, 0.038, 0.044), metallic=0.0, roughness=0.020, ior=1.333, shader="water", shader_scale=0.56)
+
+# 3-Layer High-Detail Huangshan / Black-Myth Karst Peaks framing the golden sunset chasm
+peak_mid_left    = rock_spire(r=16.5, h=46.0, segs=36, seed=101, crag=0.98, twist=22.0) | move(-38.0, 34.0, -2.5)
+peak_mid_right   = rock_spire(r=17.5, h=48.0, segs=36, seed=107, crag=0.95, twist=-18.0) | move(33.0, 38.0, -2.5)
+peak_pagoda_crag = rock_spire(r=10.5, h=17.5, segs=32, seed=113, crag=0.82, twist=12.0) | move(-18.5, 44.0, -2.2)
+
+peak_far_left    = rock_spire(r=24.5, h=84.0, segs=38, seed=211, crag=1.08, twist=28.0) | move(-44.0, 88.0, -4.0)
+peak_far_right   = rock_spire(r=24.0, h=82.0, segs=38, seed=223, crag=1.05, twist=-24.0) | move(44.5, 84.0, -4.0)
+peak_far_spire   = rock_spire(r=15.5, h=70.0, segs=34, seed=229, crag=1.14, twist=32.0) | move(-18.5, 112.0, -4.0)
+
+peak_horiz_l     = rock_spire(r=32.0, h=102.0, segs=32, seed=307, crag=1.00, twist=16.0) | move(-78.0, 136.0, -6.0)
+peak_horiz_r     = rock_spire(r=30.0, h=96.0, segs=32, seed=313, crag=1.00, twist=-20.0) | move(76.0, 134.0, -6.0)
+peak_horiz_c     = rock_spire(r=20.0, h=60.0, segs=28, seed=317, crag=0.96, twist=14.0) | move(24.0, 148.0, -6.0)
+
+# Sculpted lakeside & islet mossy boulders (anchoring every tree & pavilion!)
+rock_islet    = rock_spire(r=6.4, h=1.85, segs=26, seed=19, crag=0.58, twist=10.0) | move(0.6, 8.8, -0.55)
+rock_shore_l1 = rock_spire(r=3.2, h=1.70, segs=20, seed=23, crag=0.68, twist=15.0) | move(-13.2, -4.2, -0.45)
+rock_shore_l2 = rock_spire(r=3.6, h=1.85, segs=20, seed=29, crag=0.72, twist=-12.0) | move(-14.0, 9.6, -0.40)
+rock_shore_r1 = rock_spire(r=3.4, h=1.75, segs=20, seed=31, crag=0.65, twist=18.0) | move(11.6, -1.5, -0.45)
+rock_shore_r2 = rock_spire(r=3.0, h=1.55, segs=18, seed=37, crag=0.75, twist=-15.0) | move(6.2, 12.2, -0.45)
+rock_wf_cliff = rock_spire(r=8.5, h=29.0, segs=28, seed=41, crag=0.90, twist=-14.0) | move(17.2, 35.5, -2.0)
+rock_wf_base  = rock_spire(r=4.6, h=2.40, segs=20, seed=43, crag=0.82, twist=20.0) | move(12.2, 26.8, -0.75)
+
+# Cascading animated cliffside waterfall pouring cleanly into the jade mirror lake!
+cliff_waterfall = waterfall(w=5.0, h=27.5, d=5.6, segs=18, seed=77)
+    | rot(0.0, 0.0, 26.0)
+    | move(14.5, 31.2, -0.20)
+
+# ------------------------------------------------------------------------------
+# 3. HERO CENTERPIECE: DOUBLE-EAVE HEXAGONAL CRIMSON LAKESIDE PAVILION (重檐古亭)
+# ------------------------------------------------------------------------------
+px = 0.0
+py = 8.5
+pz = 1.22
+
+# Stepped weathered hexagonal granite foundation terrace & bridge steps
+pav_base_lo = cyl(r=4.75, h=0.85, segs=6) | move(px, py, 0.38)
+    | mat("pav_stone_lo", color=(0.19, 0.19, 0.185), metallic=0.0, roughness=0.84, shader="moss_rock", shader_scale=1.5)
+pav_base_hi = cyl(r=4.15, h=0.45, segs=6) | move(px, py, 1.00)
+    | mat("pav_stone_hi", color=(0.27, 0.255, 0.24), metallic=0.0, roughness=0.78, shader="moss_rock", shader_scale=1.8)
+
+pav_steps = box(2.4, 1.8, 0.35) | rot(0.0, 0.0, -38.0) | move(-2.45, 6.25, 0.55)
+    | mat("pav_steps", color=(0.26, 0.25, 0.235), metallic=0.0, roughness=0.80, shader="moss_rock", shader_scale=2.0)
+
+# 6 vermilion lacquered timber columns + carved stone drum bases (柱础)
+_col_r = 3.05
+_col_h = 3.95
+_col_pts = [(_col_r * cos(i * pi / 3.0), _col_r * sin(i * pi / 3.0), 0.0) for i in range(6)]
+
+pav_col_bases = cyl(r=0.27, h=0.28, segs=16, at=_col_pts)
+    | move(px, py, pz + 0.14)
+    | mat("col_drum", color=(0.33, 0.31, 0.285), metallic=0.0, roughness=0.74, shader="moss_rock", shader_scale=2.5)
+
+pav_columns = cyl(r=0.155, h=_col_h, segs=16, at=_col_pts)
+    | move(px, py, pz + _col_h * 0.5)
+    | mat("vermilion_lacquer", color=(0.44, 0.045, 0.030), metallic=0.04, roughness=0.34, coat=0.35, coat_roughness=0.18, shader="wood", shader_scale=1.2)
+
+# Upper hexagonal perimeter tie-beam frieze & gilded trim
+pav_beam_ring = pipe(r_out=3.26, r_in=2.84, h=0.44, segs=6)
+    | move(px, py, pz + _col_h - 0.14)
+    | mat("pav_beam", color=(0.35, 0.040, 0.028), metallic=0.05, roughness=0.38, coat=0.30, shader="wood", shader_scale=1.4)
+
+pav_gold_band = pipe(r_out=3.32, r_in=2.92, h=0.12, segs=6)
+    | move(px, py, pz + _col_h + 0.10)
+    | mat("pav_gold_trim", color=(0.74, 0.50, 0.16), metallic=0.80, roughness=0.30)
+
+# Wooden seated bench railing around pavilion with clean entry opening
+pav_railing = pipe(r_out=3.22, r_in=2.98, h=0.68, segs=6)
+    | cut(box(3.4, 2.2, 1.2) | rot(0.0, 0.0, -38.0) | move(-2.4, -2.1, 0.0))
+    | move(px, py, pz + 0.34)
+    | mat("pav_rail", color=(0.36, 0.042, 0.028), metallic=0.04, roughness=0.38, coat=0.30, shader="wood", shader_scale=1.5)
+
+# Lower sweeping concave upturned hexagonal flying-eave roof (下层飞檐翘角)
+pav_roof_lower = eave_roof(r_out=5.15, r_in=2.20, h=1.82, sides=6, flare=0.98, curve=1.55, thickness=0.16)
+    | move(px, py, pz + _col_h - 0.05)
+
+# Upper hexagonal clerestory drum with carved timber lattice window mullions (花格窗棂)!
+pav_upper_drum = cyl(r=2.12, h=1.08, segs=6)
+    | move(px, py, pz + _col_h + 1.95)
+    | mat("pav_upper_wall", color=(0.30, 0.040, 0.026), metallic=0.05, roughness=0.40, shader="wood", shader_scale=1.6)
+
+pav_upper_glow = cyl(r=2.15, h=0.56, segs=6)
+    | move(px, py, pz + _col_h + 1.98)
+    | mat("pav_clerestory_glow", color=(1.0, 0.62, 0.22), emission=(1.0, 0.48, 0.14), emission_strength=4.8, roughness=0.5)
+
+_mull_pts = [(2.18 * cos(i * pi / 9.0), 2.18 * sin(i * pi / 9.0), 0.0) for i in range(18)]
+pav_mullions = box(0.06, 0.06, 0.62, at=_mull_pts)
+    | move(px, py, pz + _col_h + 1.98)
+    | mat("pav_mullions", color=(0.16, 0.032, 0.022), metallic=0.05, roughness=0.48, shader="wood")
+
+pav_mullion_bar = pipe(r_out=2.22, r_in=2.12, h=0.06, segs=6)
+    | move(px, py, pz + _col_h + 1.98)
+    | mat("pav_mullion_bar", color=(0.16, 0.032, 0.022), metallic=0.05, roughness=0.48)
+
+# Upper sweeping concave hexagonal flying-eave spire roof (上层重檐宝顶)
+pav_roof_upper = eave_roof(r_out=3.75, r_in=0.06, h=2.35, sides=6, flare=1.15, curve=1.65, thickness=0.14)
+    | move(px, py, pz + _col_h + 2.38)
+
+# Gilded bronze lotus-gourd finial spire (鎏金葫芦宝顶)
+pav_finial = revolve(
+    profile=[(0.01, 0.0), (0.34, 0.08), (0.28, 0.24), (0.14, 0.38), (0.26, 0.62), (0.22, 0.86), (0.09, 1.05), (0.14, 1.24), (0.04, 1.52), (0.005, 1.75)],
+    segs=20
+) | move(px, py, pz + _col_h + 4.70)
+  | mat("gilded_finial", color=(0.86, 0.62, 0.20), metallic=0.92, roughness=0.22)
+
+# Ancient weathered bronze incense tripod censer inside pavilion (青铜香炉)
+pav_censer = revolve(
+    profile=[(0.01, 0.0), (0.34, 0.04), (0.22, 0.35), (0.48, 0.68), (0.52, 0.92), (0.40, 1.06), (0.44, 1.16), (0.36, 1.18), (0.34, 0.96)],
+    segs=20
+) | move(px, py, pz)
+  | mat("ancient_bronze", color=(0.14, 0.16, 0.12), metallic=0.78, roughness=0.44)
+
+pav_embers = sphere(r=0.26, segs=12) | scale(1.0, 1.0, 0.32) | move(px, py, pz + 1.04)
+    | mat("censer_embers", color=(1.0, 0.30, 0.05), emission=(1.0, 0.26, 0.04), emission_strength=10.5, roughness=0.6)
+
+# 6 Hanging Crimson Silk Palace Lanterns with bronze chains, caps & tassels gently swaying!
+_lsway_x = sin(time * 1.45) * 0.045
+_lsway_y = cos(time * 1.18) * 0.035
+_lan_r = 4.48
+_lan_z = pz + _col_h - 0.56
+_lan_pts = [(_lan_r * cos(i * pi / 3.0) + _lsway_x, _lan_r * sin(i * pi / 3.0) + _lsway_y, 0.0) for i in range(6)]
+
+pav_lantern_chains = cyl(r=0.018, h=0.46, segs=6, at=_lan_pts)
+    | move(px, py, _lan_z + 0.50)
+    | mat("lantern_chain", color=(0.16, 0.12, 0.08), metallic=0.80, roughness=0.38)
+
+pav_lanterns_glow = cyl(r=0.22, h=0.52, segs=10, at=_lan_pts)
+    | move(px, py, _lan_z)
+    | mat("palace_lantern", color=(1.0, 0.34, 0.08), emission=(1.0, 0.40, 0.09), emission_strength=9.5, roughness=0.45)
+
+pav_lantern_caps = cyl(r=0.26, h=0.08, segs=10, at=_lan_pts)
+    | move(px, py, _lan_z + 0.29)
+    | mat("lantern_brass_top", color=(0.22, 0.14, 0.07), metallic=0.82, roughness=0.34)
+
+pav_lantern_bots = cyl(r=0.20, h=0.07, segs=10, at=_lan_pts)
+    | move(px, py, _lan_z - 0.29)
+    | mat("lantern_brass_bot", color=(0.22, 0.14, 0.07), metallic=0.82, roughness=0.34)
+
+pav_lantern_tassels = cone(r0=0.06, r1=0.015, h=0.28, segs=8, at=_lan_pts)
+    | move(px, py, _lan_z - 0.45)
+    | mat("lantern_tassel", color=(0.56, 0.05, 0.03), metallic=0.0, roughness=0.65)
+
+# Warm golden sanctuary point lights (lanterns + censer firelight!)
+light_point(pos=(px, py, pz + 2.3), color=(1.0, 0.52, 0.18), energy=145.0, radius=0.48)
+light_point(pos=(px - 3.6, py - 2.3, _lan_z - 0.15), color=(1.0, 0.46, 0.14), energy=88.0, radius=0.32)
+light_point(pos=(px + 3.6, py - 2.3, _lan_z - 0.15), color=(1.0, 0.46, 0.14), energy=88.0, radius=0.32)
+light_point(pos=(px + 0.0, py + 4.1, _lan_z - 0.15), color=(1.0, 0.46, 0.14), energy=78.0, radius=0.32)
+
+# ------------------------------------------------------------------------------
+# 4. CURVED ANCIENT STONE ARCH BRIDGE (古石拱桥) & MOSSY STONE LANTERNS (石灯笼)
+# ------------------------------------------------------------------------------
+bridge = arch_bridge(length=11.6, width=2.55, arch_h=1.78, deck_t=0.42, posts=7)
+    | rot(0.0, 0.0, 38.0)
+    | move(-6.6, 2.3, 0.12)
+
+def stone_lantern_body(lx, ly, lz) = cyl(r=0.38, h=0.24, segs=6) | move(0.0, 0.0, 0.12)
+    | add(cyl(r=0.16, h=1.05, segs=8) | move(0.0, 0.0, 0.72))
+    | add(cyl(r=0.36, h=0.16, segs=6) | move(0.0, 0.0, 1.32))
+    | add(eave_roof(r_out=0.62, r_in=0.05, h=0.38, sides=6, flare=0.85, curve=1.5, thickness=0.08) | move(0.0, 0.0, 1.82))
+    | move(lx, ly, lz)
+    | mat("stone_lan", color=(0.22, 0.22, 0.21), metallic=0.0, roughness=0.82, shader="moss_rock", shader_scale=2.5)
+
+sl_1 = stone_lantern_body(-10.5, -2.4, 0.55)
+sl_1_glow = cyl(r=0.20, h=0.42, segs=6) | move(-10.5, -2.4, 2.15)
+    | mat("sl_glow_1", color=(1.0, 0.50, 0.14), emission=(1.0, 0.46, 0.12), emission_strength=9.0, roughness=0.4)
+light_point(pos=(-10.5, -2.4, 2.2), color=(1.0, 0.48, 0.15), energy=50.0, radius=0.22)
+
+sl_2 = stone_lantern_body(-3.8, 3.3, 0.45)
+sl_2_glow = cyl(r=0.20, h=0.42, segs=6) | move(-3.8, 3.3, 2.05)
+    | mat("sl_glow_2", color=(1.0, 0.50, 0.14), emission=(1.0, 0.46, 0.12), emission_strength=9.0, roughness=0.4)
+light_point(pos=(-3.8, 3.3, 2.1), color=(1.0, 0.48, 0.15), energy=45.0, radius=0.22)
+
+sl_3 = stone_lantern_body(7.8, -0.5, 0.48)
+sl_3_glow = cyl(r=0.20, h=0.42, segs=6) | move(7.8, -0.5, 2.08)
+    | mat("sl_glow_3", color=(1.0, 0.50, 0.14), emission=(1.0, 0.46, 0.12), emission_strength=9.0, roughness=0.4)
+light_point(pos=(7.8, -0.5, 2.15), color=(1.0, 0.48, 0.15), energy=45.0, radius=0.22)
+
+# ------------------------------------------------------------------------------
+# 5. DISTANT 5-STORY CLIFFSIDE ANCIENT PAGODA (左侧悬崖五重宝塔 — UNOBSTRUCTED!)
+# ------------------------------------------------------------------------------
+tgx = -18.5
+tgy = 44.0
+tgz = 14.2
+
+pag_base = cyl(r=4.2, h=1.8, segs=8) | move(tgx, tgy, tgz + 0.9)
+    | mat("pag_base", color=(0.18, 0.18, 0.185), metallic=0.0, roughness=0.84, shader="moss_rock", shader_scale=1.2)
+
+pag_core = cone(r0=3.15, r1=1.45, h=15.8, segs=8) | move(tgx, tgy, tgz + 9.6)
+    | mat("pag_wall", color=(0.30, 0.052, 0.036), metallic=0.04, roughness=0.52, shader="wood", shader_scale=0.9)
+
+pag_glow_1 = cyl(r=2.92, h=0.72, segs=8) | move(tgx, tgy, tgz + 3.4)
+    | mat("pag_win1", color=(1.0, 0.62, 0.22), emission=(1.0, 0.52, 0.16), emission_strength=7.5, roughness=0.4)
+pag_glow_3 = cyl(r=2.36, h=0.62, segs=8) | move(tgx, tgy, tgz + 9.5)
+    | mat("pag_win3", color=(1.0, 0.62, 0.22), emission=(1.0, 0.52, 0.16), emission_strength=8.5, roughness=0.4)
+pag_glow_5 = cyl(r=1.80, h=0.52, segs=8) | move(tgx, tgy, tgz + 15.2)
+    | mat("pag_win5", color=(1.0, 0.65, 0.25), emission=(1.0, 0.56, 0.18), emission_strength=9.5, roughness=0.4)
+
+pag_r1 = eave_roof(r_out=5.2, r_in=2.8, h=1.75, sides=8, flare=0.95, curve=1.55, thickness=0.18) | move(tgx, tgy, tgz + 4.1)
+pag_r2 = eave_roof(r_out=4.5, r_in=2.4, h=1.60, sides=8, flare=0.98, curve=1.55, thickness=0.16) | move(tgx, tgy, tgz + 7.2)
+pag_r3 = eave_roof(r_out=3.9, r_in=2.0, h=1.50, sides=8, flare=1.02, curve=1.58, thickness=0.15) | move(tgx, tgy, tgz + 10.2)
+pag_r4 = eave_roof(r_out=3.3, r_in=1.6, h=1.40, sides=8, flare=1.05, curve=1.60, thickness=0.14) | move(tgx, tgy, tgz + 13.0)
+pag_r5 = eave_roof(r_out=2.85, r_in=0.06, h=2.45, sides=8, flare=1.18, curve=1.68, thickness=0.14) | move(tgx, tgy, tgz + 15.7)
+
+pag_spire = cone(r0=0.22, r1=0.02, h=3.4, segs=12) | move(tgx, tgy, tgz + 19.7)
+    | mat("pag_spire", color=(0.88, 0.64, 0.22), metallic=0.92, roughness=0.22)
+
+# ------------------------------------------------------------------------------
+# 6. GNARLED ANCIENT RED MAPLES (~7,600 CRISP INDIVIDUAL 3D LEAVES!) & CLIFF PINES
+# ------------------------------------------------------------------------------
+maple_fg_left = tree(h=8.4, spread=5.8, leaves=950, lean=(2.3, 1.3), seed=11, time=time, wind=1.0, style="maple")
+    | move(-13.2, -4.6, 0.55)
+
+maple_fg_right = tree(h=8.6, spread=6.0, leaves=950, lean=(-2.4, 1.0), seed=23, time=time, wind=1.0, style="maple")
+    | move(11.6, -1.6, 0.55)
+
+# Safely positioned outside pavilion eaves so crimson branches frame the pavilion without clipping inside!
+maple_islet = tree(h=7.2, spread=4.6, leaves=850, lean=(0.6, 0.4), seed=37, time=time, wind=0.9, style="maple")
+    | move(6.2, 12.2, 0.45)
+
+# Firmly rooted on mossy shore boulder rock_shore_l2!
+maple_mid_left = tree(h=9.0, spread=6.2, leaves=900, lean=(2.3, 0.5), seed=53, time=time, wind=1.0, style="maple")
+    | move(-14.2, 9.8, 0.35)
+
+maple_far_right = tree(h=9.2, spread=6.2, leaves=900, lean=(-2.0, -0.5), seed=71, time=time, wind=0.95, style="maple")
+    | move(15.2, 16.5, 1.15)
+
+maple_back_cove = tree(h=8.4, spread=5.6, leaves=850, lean=(1.5, -1.0), seed=89, time=time, wind=0.9, style="maple")
+    | move(-9.5, 22.8, 1.10)
+
+# Ancient Huangshan cliff pines clinging heroically to upper granite crags (迎客松)
+pine_cliff_l = tree(h=8.2, spread=6.4, leaves=900, lean=(2.8, -0.6), seed=131, time=time, wind=0.8, style="pine")
+    | move(-22.5, 22.0, 10.5)
+
+pine_cliff_r = tree(h=8.6, spread=6.6, leaves=900, lean=(-2.8, -0.8), seed=149, time=time, wind=0.8, style="pine")
+    | move(23.5, 24.5, 11.5)
+
+pine_pagoda  = tree(h=6.8, spread=5.4, leaves=750, lean=(2.2, -0.5), seed=167, time=time, wind=0.75, style="pine")
+    | move(-13.8, 41.0, 13.5)
+
+# ------------------------------------------------------------------------------
+# 7. DYNAMIC FALLING AUTUMN LEAVES & LUMINOUS GOLDEN SPIRIT PARTICLES
+# ------------------------------------------------------------------------------
+falling_maple_leaves = scatter_leaves(
+    count=580,
+    size=0.115,
+    center=(0.0, 6.5, 0.0),
+    span_x=34.0,
+    span_y=36.0,
+    z_min=0.015,
+    z_max=11.5,
+    time=time,
+    seed=303,
+    wind=(0.68, -0.28)
+)
+
+# Delicate warm honey-gold firefly / spirit motes (soft warm bloom halos, ZERO spiky crosses!)
+spirit_fireflies = scatter_particles(
+    count=480,
+    r=0.026,
+    center=(0.0, 7.5, 0.0),
+    span_x=32.0,
+    span_y=34.0,
+    z_min=0.25,
+    z_max=9.6,
+    time=time,
+    seed=707,
+    rise=0.24,
+    color=(1.0, 0.72, 0.24),
+    emission=18.5
+)
+
+# ------------------------------------------------------------------------------
+# 8. 5-ACT 60-SECOND CONTINUOUS SWEEPING CINEMA CAMERA CHOREOGRAPHY
+# ------------------------------------------------------------------------------
+w1 = smoothstep(0.0, 12.0, time)
+w2 = smoothstep(12.0, 24.0, time)
+w3 = smoothstep(24.0, 36.0, time)
+w4 = smoothstep(36.0, 49.0, time)
+w5 = smoothstep(49.0, 60.0, time)
+
+# Act 1 (0..12s): Clean unobstructed mirror-lake glide awakening toward crimson pavilion, bridge & sunset!
+cx_a = lerp(-2.6, 2.2, w1)
+cy_a = lerp(-11.4, -7.2, w1)
+cz_a = lerp(2.10, 2.60, w1)
+
+# Act 2 (12..24s): Sweep left past glowing stone lantern & curved stone arch bridge
+cx_b = lerp(cx_a, -10.0, w2)
+cy_b = lerp(cy_a, -1.6, w2)
+cz_b = lerp(cz_a, 4.15, w2)
+
+# Act 3 (24..36s): Hero sanctuary semi-orbit around crimson pavilion & glowing palace lanterns
+_orb_ang = lerp(0.0, 1.0, w3)
+cx_c = lerp(cx_b, 11.5, w3) - sin(_orb_ang * pi) * 2.5
+cy_c = lerp(cy_b, 2.2, w3) - sin(_orb_ang * pi) * 6.8
+cz_c = lerp(cz_b, 5.10, w3)
+
+# Act 4 (36..49s): Soaring panoramic crane reveal showing left pagoda, center pavilion, right waterfall & God Rays!
+cx_d = lerp(cx_c, -0.5, w4) + sin(w4 * pi) * 4.5
+cy_d = lerp(cy_c, -24.5, w4)
+cz_d = lerp(cz_c, 13.2, w4)
+
+# Act 5 (49..60s): Poetic dusk horizon drift framing the complete left-center-right Autumn Sanctuary!
+cam_x = lerp(cx_d, -2.8, w5)
+cam_y = lerp(cy_d, -27.5, w5)
+cam_z = lerp(cz_d, 10.8, w5)
+
+# Smooth cinematic aim weaving across pavilion -> bridge -> sanctuary -> epic valley/pagoda panorama
+tx_a = lerp(0.6, -1.2, w1)
+ty_a = lerp(11.5, 8.2, w1)
+tz_a = lerp(4.8, 4.4, w1)
+
+tx_b = lerp(tx_a, 0.2, w2)
+ty_b = lerp(ty_a, 8.5, w2)
+tz_b = lerp(tz_a, 4.6, w2)
+
+tx_c = lerp(tx_b, 0.8, w3)
+ty_c = lerp(ty_b, 9.2, w3)
+tz_c = lerp(tz_b, 5.0, w3)
+
+tx_d = lerp(tx_c, -0.5, w4)
+ty_d = lerp(ty_c, 22.0, w4)
+tz_d = lerp(tz_c, 10.8, w4)
+
+tgt_x = lerp(tx_d, -0.8, w5)
+tgt_y = lerp(ty_d, 25.0, w5)
+tgt_z = lerp(tz_d, 11.4, w5)
+
+cam_lens = lerp(34.0, 24.0, smoothstep(32.0, 48.0, time))
+
+camera(
+    pos=(cam_x, cam_y, cam_z),
+    target=(tgt_x, tgt_y, tgt_z),
+    lens=cam_lens,
+    fstop=0.0
+)
+
+# ------------------------------------------------------------------------------
+# 9. FILMIC POST-FX, POETIC FADES & CLEAN FINALE CARD
+# ------------------------------------------------------------------------------
+fade_in  = smoothstep(0.0, 2.0, time)
+fade_out = 1.0 - smoothstep(57.8, 60.0, time)
+master_fade = fade_in * fade_out
+
+post(
+    exposure=0.14,
+    contrast=1.10,
+    streaks=0.0,
+    bloom=0.34,
+    bloom_threshold=1.12,
+    bloom_radius=24.0,
+    denoise=true,
+    vignette=0.22,
+    fade=master_fade
+)
+
+title_alpha = smoothstep(51.5, 53.6, time) * (1.0 - smoothstep(57.4, 59.4, time))
+title(
+    eyebrow="FORMA ENGINE / 1.9 MB PURE RUST / APPLE METAL GPU",
+    text="AUTUMN SANCTUARY",
+    subtitle="ORIENTAL MYTHIC LANDSCAPE - VOLUMETRIC PATH TRACING",
+    x=0.50,
+    y=0.84,
+    alpha=title_alpha,
+    color=(1.0, 0.94, 0.82),
+    divider=true
+)
+
+# ------------------------------------------------------------------------------
+# 10. 60-SECOND EASTERN MYTHIC D-MINOR PENTATONIC SOUNDTRACK (D F G A C)
+# ------------------------------------------------------------------------------
+audio_pad(root=73.42, gain=0.42)
+audio_ambient(gain=0.14, wind=0.95, water=0.68)
+
+# Act 1 (0..12s): Awakening temple drum + contemplative Guqin pentatonic arpeggio
+audio_impact(at=0.2, f_start=86.0, f_end=36.7, dur=3.2, gain=0.38)
+audio_pluck(at=1.2, freq=146.83, dur=4.5, gain=0.26, pan=-0.28, bright=0.38)
+audio_pluck(at=2.6, freq=220.00, dur=4.0, gain=0.24, pan=0.22, bright=0.45)
+audio_pluck(at=4.1, freq=261.63, dur=3.8, gain=0.23, pan=-0.16, bright=0.50)
+audio_pluck(at=5.8, freq=293.66, dur=4.2, gain=0.25, pan=0.32, bright=0.52)
+audio_pluck(at=7.6, freq=349.23, dur=3.8, gain=0.22, pan=-0.24, bright=0.55)
+audio_pluck(at=9.2, freq=329.63, dur=3.5, gain=0.18, pan=0.18, bright=0.42)
+audio_pluck(at=10.5, freq=293.66, dur=4.5, gain=0.24, pan=0.0, bright=0.48)
+audio_chime(at=6.0, freq=1174.66, dur=4.8, gain=0.07, pan=-0.45)
+
+# Act 2 (12..24s): Gliding under crimson maples — Bamboo Xiao flute enters over Guqin!
+audio_riser(at=12.0, dur=2.2, gain=0.09)
+audio_impact(at=12.0, f_start=78.0, f_end=36.7, dur=2.8, gain=0.32)
+audio_flute(at=13.2, freq=587.33, dur=4.2, gain=0.19, pan=-0.18, vibrato=1.1)
+audio_flute(at=17.1, freq=698.46, dur=3.4, gain=0.20, pan=0.14, vibrato=1.0)
+audio_flute(at=20.2, freq=659.25, dur=2.4, gain=0.17, pan=0.05, vibrato=0.9)
+audio_flute(at=22.2, freq=587.33, dur=3.6, gain=0.18, pan=-0.10, vibrato=1.15)
+audio_pluck(at=12.6, freq=146.83, dur=4.2, gain=0.25, pan=-0.35, bright=0.40)
+audio_pluck(at=14.4, freq=220.00, dur=3.8, gain=0.22, pan=0.30, bright=0.46)
+audio_pluck(at=16.0, freq=293.66, dur=3.6, gain=0.22, pan=-0.20, bright=0.52)
+audio_pluck(at=18.2, freq=174.61, dur=4.2, gain=0.24, pan=0.25, bright=0.42)
+audio_pluck(at=19.8, freq=261.63, dur=3.8, gain=0.22, pan=-0.30, bright=0.50)
+audio_pluck(at=21.6, freq=220.00, dur=4.0, gain=0.23, pan=0.18, bright=0.46)
+
+# Act 3 (24..36s): Sanctuary pavilion hero orbit — richer soaring theme + temple chimes!
+audio_impact(at=24.2, f_start=92.0, f_end=36.7, dur=3.0, gain=0.36)
+audio_chime(at=24.5, freq=880.00, dur=5.0, gain=0.08, pan=0.40)
+audio_flute(at=25.8, freq=783.99, dur=3.8, gain=0.21, pan=0.20, vibrato=1.15)
+audio_flute(at=29.3, freq=880.00, dur=4.4, gain=0.22, pan=-0.12, vibrato=1.25)
+audio_flute(at=33.4, freq=698.46, dur=3.4, gain=0.19, pan=0.15, vibrato=1.05)
+audio_pluck(at=24.8, freq=146.83, dur=4.0, gain=0.26, pan=-0.32, bright=0.45)
+audio_pluck(at=26.2, freq=293.66, dur=3.6, gain=0.24, pan=0.28, bright=0.55)
+audio_pluck(at=27.6, freq=349.23, dur=3.5, gain=0.23, pan=-0.22, bright=0.58)
+audio_pluck(at=29.0, freq=440.00, dur=4.0, gain=0.25, pan=0.35, bright=0.60)
+audio_pluck(at=31.0, freq=392.00, dur=3.6, gain=0.22, pan=-0.26, bright=0.52)
+audio_pluck(at=32.8, freq=293.66, dur=4.0, gain=0.24, pan=0.20, bright=0.48)
+audio_pluck(at=34.6, freq=220.00, dur=4.2, gain=0.25, pan=-0.18, bright=0.42)
+
+# Act 4 (36..49s): Epic valley & cliff pagoda crane reveal — majestic crescendo!
+audio_riser(at=36.5, dur=2.6, gain=0.12)
+audio_impact(at=36.5, f_start=98.0, f_end=36.7, dur=3.8, gain=0.44)
+audio_chime(at=36.8, freq=1174.66, dur=5.5, gain=0.09, pan=-0.38)
+audio_chime(at=42.5, freq=1396.91, dur=5.0, gain=0.08, pan=0.42)
+audio_flute(at=37.6, freq=880.00, dur=4.6, gain=0.23, pan=-0.16, vibrato=1.25)
+audio_flute(at=41.8, freq=1046.50, dur=4.2, gain=0.22, pan=0.18, vibrato=1.20)
+audio_flute(at=45.6, freq=880.00, dur=3.8, gain=0.20, pan=-0.10, vibrato=1.10)
+audio_pluck(at=37.0, freq=146.83, dur=4.6, gain=0.28, pan=-0.35, bright=0.44)
+audio_pluck(at=38.6, freq=220.00, dur=4.0, gain=0.25, pan=0.32, bright=0.50)
+audio_pluck(at=40.0, freq=293.66, dur=3.8, gain=0.25, pan=-0.24, bright=0.56)
+audio_pluck(at=41.5, freq=440.00, dur=4.2, gain=0.26, pan=0.26, bright=0.60)
+audio_pluck(at=43.4, freq=523.25, dur=4.0, gain=0.24, pan=-0.30, bright=0.58)
+audio_pluck(at=45.2, freq=392.00, dur=4.2, gain=0.23, pan=0.22, bright=0.52)
+audio_pluck(at=47.0, freq=349.23, dur=4.4, gain=0.24, pan=-0.18, bright=0.48)
+
+# Act 5 (49..60s): Poetic dusk resolution — fading temple resonance & final Guqin D chord
+audio_impact(at=49.2, f_start=74.0, f_end=36.7, dur=3.5, gain=0.30)
+audio_flute(at=50.2, freq=587.33, dur=5.6, gain=0.18, pan=0.06, vibrato=1.15)
+audio_pluck(at=49.8, freq=293.66, dur=5.2, gain=0.24, pan=-0.25, bright=0.42)
+audio_pluck(at=51.8, freq=220.00, dur=5.4, gain=0.22, pan=0.22, bright=0.38)
+audio_pluck(at=53.8, freq=146.83, dur=6.0, gain=0.25, pan=0.0, bright=0.34)
+audio_chime(at=54.2, freq=1174.66, dur=5.6, gain=0.07, pan=0.28)

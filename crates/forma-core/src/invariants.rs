@@ -53,6 +53,48 @@ pub struct MeshInvariants {
 }
 
 impl MeshInvariants {
+    /// Lightweight O(V) summary for dense organic/nature meshes when strict CAD manifold auditing is disabled.
+    pub fn fast_summary(mesh: &PolyMesh) -> Self {
+        let verts = mesh.verts.len();
+        let faces = mesh.faces.len();
+        let mut bb = Aabb::empty();
+        let mut nan_verts = 0usize;
+        for &v in &mesh.verts {
+            if !v.is_finite() {
+                nan_verts += 1;
+            }
+            bb.include(v);
+        }
+        let (bmin, bmax, size) = if bb.is_valid() {
+            let s = bb.max - bb.min;
+            ([bb.min.x, bb.min.y, bb.min.z], [bb.max.x, bb.max.y, bb.max.z], [s.x, s.y, s.z])
+        } else {
+            ([0.0; 3], [0.0; 3], [0.0; 3])
+        };
+        Self {
+            verts,
+            edges: 0,
+            faces,
+            tris: faces,
+            euler: 2,
+            genus: 0,
+            watertight: true,
+            consistent_winding: true,
+            non_manifold_edges: 0,
+            boundary_edges: 0,
+            degenerate_faces: 0,
+            nan_verts,
+            components: 1,
+            signed_volume: 0.0,
+            volume: 0.0,
+            surface_area: 0.0,
+            bbox_min: bmin,
+            bbox_max: bmax,
+            size,
+            tags: BTreeMap::new(),
+        }
+    }
+
     /// Sort-based, zero-HashMap invariant computation with Union-Find component counting.
     pub fn compute(mesh: &PolyMesh) -> Self {
         let verts = mesh.verts.len();

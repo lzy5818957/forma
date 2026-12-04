@@ -202,6 +202,68 @@ pub enum AudioCue {
     Riser { hit_s: f64, dur_s: f64, gain: f32 },
     /// Precision Swiss-watch mechanical lock click at `time_s`.
     Click { time_s: f64, gain: f32 },
+    /// Karplus-Strong physical plucked string (Guqin / Guzheng / Harp / Koto).
+    Pluck { time_s: f64, freq_hz: f64, dur_s: f64, gain: f32, pan: f32, bright: f32 },
+    /// Expressive breathy bamboo flute / Xiao / Shakuhachi sustained swell.
+    Flute { time_s: f64, freq_hz: f64, dur_s: f64, gain: f32, pan: f32, vibrato: f32 },
+    /// Immersive stereo natural environment bed (mountain wind + distant waterfall murmur).
+    Ambient { gain: f32, wind: f32, water: f32 },
+}
+
+/// Physically-based atmospheric sky dome, directional sun, volumetric valley mist & Mie God Rays.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkyConfig {
+    pub enabled: bool,
+    /// Unit vector pointing TOWARD the sun (e.g. (0.15, 0.96, 0.22) for golden sunset).
+    pub sun_dir: Vec3,
+    /// Direct sun tint RGB.
+    pub sun_color: [f32; 3],
+    /// Direct sun irradiance multiplier.
+    pub sun_energy: f32,
+    /// Angular sun disc radius in degrees (controls both sun disc size and soft shadow penumbra).
+    pub sun_radius_deg: f32,
+    /// Upper sky zenith color.
+    pub zenith: [f32; 3],
+    /// Horizon scattering band color.
+    pub horizon: [f32; 3],
+    /// Warm circumsolar Mie halo color.
+    pub haze: [f32; 3],
+    /// Backlit volumetric cloud layer coverage [0..1].
+    pub clouds: f32,
+    /// Exponential height-fog density (0 disables fog & volumetric march).
+    pub fog_density: f32,
+    /// Fog vertical scale height in scene units (meters).
+    pub fog_height: f32,
+    /// Base Z elevation where valley mist pools.
+    pub fog_base_z: f32,
+    /// Ambient fog in-scattering color.
+    pub fog_color: [f32; 3],
+    /// Shadowed ray-marched Mie God-Ray intensity (Tyndall shafts).
+    pub godrays: f32,
+    /// Henyey-Greenstein phase anisotropy [-0.95..0.95] (0.72 = crisp forward shafts).
+    pub godray_g: f32,
+}
+
+impl Default for SkyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            sun_dir: Vec3::new(0.18, 0.96, 0.20).normalized(),
+            sun_color: [1.0, 0.64, 0.30],
+            sun_energy: 6.5,
+            sun_radius_deg: 1.6,
+            zenith: [0.055, 0.085, 0.17],
+            horizon: [0.72, 0.36, 0.17],
+            haze: [1.0, 0.58, 0.22],
+            clouds: 0.45,
+            fog_density: 0.0,
+            fog_height: 18.0,
+            fog_base_z: 0.0,
+            fog_color: [0.46, 0.31, 0.22],
+            godrays: 0.0,
+            godray_g: 0.74,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -209,6 +271,11 @@ pub struct StudioConfig {
     pub camera: Option<StudioCamera>,
     pub world_color: [f32; 3],
     pub world_strength: f32,
+    #[serde(default)]
+    pub sky: SkyConfig,
+    /// Animation time in seconds (auto-populated from scene scalar `time` for animated water/mist/clouds).
+    #[serde(default)]
+    pub time_sec: f32,
     pub lights: Vec<StudioLight>,
     pub post: PostConfig,
     pub overlays: Vec<TitleOverlay>,
@@ -223,6 +290,8 @@ impl Default for StudioConfig {
             camera: None,
             world_color: [0.002, 0.0025, 0.0038],
             world_strength: 1.0,
+            sky: SkyConfig::default(),
+            time_sec: 0.0,
             lights: Vec::new(),
             post: PostConfig::default(),
             overlays: Vec::new(),

@@ -343,6 +343,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "clamp" | "lerp" | "mix" | "smoothstep" | "select" => 3,
         "camera" => 2,
         "world" => 2,
+        "sky" => 0,
         "light_area" => 4,
         "light_spot" => 3,
         "light_point" => 2,
@@ -353,6 +354,17 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "audio_chime" => 2,
         "audio_riser" => 2,
         "audio_click" => 2,
+        "audio_pluck" => 2,
+        "audio_flute" => 2,
+        "audio_ambient" => 1,
+        "terrain" | "heightfield" => 4,
+        "rock_spire" | "mountain" => 3,
+        "eave_roof" | "pagoda_roof" => 4,
+        "arch_bridge" => 3,
+        "tree" => 3,
+        "scatter_leaves" => 2,
+        "scatter_particles" => 2,
+        "waterfall" => 3,
         "bezier" => 2,
         "nurbs" | "bspline" => 3,
         "clearance" | "section" => 2,
@@ -418,8 +430,11 @@ const CALL_NAMES: &[&str] = &[
     "bspline", "clearance", "section", "checkpoint", "rollback", "undo", "units", "unit", "del", "remove", "sqrt", "sin",
     "cos", "tan", "asin", "acos", "atan", "atan2", "abs", "deg", "rad",
     "min", "max", "clamp", "lerp", "mix", "smoothstep", "pow", "step", "select",
-    "camera", "world", "light_area", "light_spot", "light_point", "post", "title",
+    "camera", "world", "sky", "light_area", "light_spot", "light_point", "post", "title",
     "audio_pad", "audio_impact", "audio_chime", "audio_riser", "audio_click",
+    "audio_pluck", "audio_flute", "audio_ambient",
+    "terrain", "heightfield", "rock_spire", "mountain", "eave_roof", "pagoda_roof",
+    "arch_bridge", "tree", "scatter_leaves", "scatter_particles", "waterfall",
 ];
 
 const PIPE_OP_NAMES: &[&str] = &[
@@ -461,6 +476,12 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "select" => &["cond", "a", "b"],
         "camera" => &["pos", "at", "target", "look", "up", "lens", "fstop", "focus_dist", "blades"],
         "world" => &["color", "strength"],
+        "sky" => &[
+            "enabled", "sun_dir", "sun_color", "sun_energy", "sun_radius",
+            "zenith", "horizon", "haze", "clouds",
+            "fog_density", "fog_height", "fog_base_z", "fog_color",
+            "godrays", "godray_g", "time",
+        ],
         "light_area" => &["pos", "at", "target", "width", "w", "height", "h", "size", "color", "strength", "energy", "gradient", "visible"],
         "light_spot" => &["pos", "at", "target", "color", "energy", "strength", "angle", "blend", "radius"],
         "light_point" => &["pos", "at", "color", "energy", "strength", "radius"],
@@ -471,6 +492,41 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
         "audio_chime" => &["at", "time", "freq", "dur", "gain", "pan"],
         "audio_riser" => &["at", "hit", "time", "dur", "gain"],
         "audio_click" => &["at", "time", "gain"],
+        "audio_pluck" => &["at", "time", "freq", "dur", "gain", "pan", "bright"],
+        "audio_flute" => &["at", "time", "freq", "dur", "gain", "pan", "vibrato"],
+        "audio_ambient" => &["gain", "wind", "water"],
+        "terrain" | "heightfield" => &[
+            "sx", "size_x", "w", "sy", "size_y", "d", "height", "h", "segs", "segs_x", "segs_y",
+            "seed", "style", "lake_r", "rot", "rotate", "at", "center", "z0",
+        ],
+        "rock_spire" | "mountain" => &[
+            "r", "radius", "h", "height", "segs", "segments", "seed", "crag", "twist",
+            "rot", "rotate", "at", "center", "z0",
+        ],
+        "eave_roof" | "pagoda_roof" => &[
+            "r_out", "ro", "r", "r_in", "ri", "h", "height", "sides", "segs", "flare", "curve", "thickness", "t",
+            "rot", "rotate", "at", "center", "z0",
+        ],
+        "arch_bridge" => &[
+            "length", "len", "l", "width", "w", "arch_h", "h", "height", "deck_t", "posts",
+            "rot", "rotate", "at", "center", "z0",
+        ],
+        "tree" => &[
+            "h", "height", "spread", "r", "trunk_r", "leaves", "leaf_count", "lean", "lean_x", "lean_y",
+            "seed", "time", "wind", "style", "rot", "rotate", "at", "center", "z0",
+        ],
+        "scatter_leaves" => &[
+            "count", "n", "center", "span", "span_x", "span_y", "z_min", "z_max", "size",
+            "time", "seed", "wind", "wind_x", "wind_y", "rot", "rotate", "at", "z0",
+        ],
+        "scatter_particles" => &[
+            "count", "n", "center", "span", "span_x", "span_y", "z_min", "z_max", "r", "radius",
+            "time", "seed", "rise", "color", "emission", "rot", "rotate", "at", "z0",
+        ],
+        "waterfall" => &[
+            "w", "width", "h", "height", "d", "depth", "segs", "segments", "seed",
+            "rot", "rotate", "at", "center", "z0",
+        ],
         "bezier" => &["points", "pts", "segs", "segments"],
         "nurbs" | "bspline" => &["points", "pts", "degree", "deg", "segs", "segments", "weights"],
         "clearance" => &["a", "b"],
@@ -512,7 +568,8 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "on" | "place_on" => &["base", "gap"],
         "mat" | "material" => &[
             "name", "color", "metallic", "m", "roughness", "r", "faces", "tag",
-            "coat", "coat_roughness", "ior", "transmission", "emission", "emission_strength", "micro_roughness",
+            "coat", "coat_roughness", "ior", "transmission", "emission", "emission_strength",
+            "micro_roughness", "subsurface", "sss", "shader", "shader_scale",
         ],
         "mirror" => &["axis", "union"],
         "pattern_linear" | "array" => &["count", "n", "step", "union"],
@@ -1296,6 +1353,46 @@ impl<'a> Parser<'a> {
                 self.scene.studio.world_strength = str_v.max(0.0);
                 return Ok(Val::Bool(true));
             }
+            "sky" => {
+                let s = &mut self.scene.studio.sky;
+                s.enabled = kw.get("enabled").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
+                if let Some(v) = kw.get("sun_dir") {
+                    let d = v.as_vec3(&ctx)?;
+                    if d.len_sq() > 1e-12 {
+                        s.sun_dir = d.normalized();
+                    }
+                }
+                if let Some(v) = kw.get("sun_color") {
+                    let c = v.as_vec3(&ctx)?;
+                    s.sun_color = [c.x as f32, c.y as f32, c.z as f32];
+                }
+                if let Some(v) = kw.get("sun_energy") { s.sun_energy = v.as_num(&ctx)?.max(0.0) as f32; }
+                if let Some(v) = kw.get("sun_radius") { s.sun_radius_deg = v.as_num(&ctx)?.clamp(0.1, 15.0) as f32; }
+                if let Some(v) = kw.get("zenith") {
+                    let c = v.as_vec3(&ctx)?;
+                    s.zenith = [c.x as f32, c.y as f32, c.z as f32];
+                }
+                if let Some(v) = kw.get("horizon") {
+                    let c = v.as_vec3(&ctx)?;
+                    s.horizon = [c.x as f32, c.y as f32, c.z as f32];
+                }
+                if let Some(v) = kw.get("haze") {
+                    let c = v.as_vec3(&ctx)?;
+                    s.haze = [c.x as f32, c.y as f32, c.z as f32];
+                }
+                if let Some(v) = kw.get("clouds") { s.clouds = v.as_num(&ctx)?.clamp(0.0, 1.0) as f32; }
+                if let Some(v) = kw.get("fog_density") { s.fog_density = v.as_num(&ctx)?.max(0.0) as f32; }
+                if let Some(v) = kw.get("fog_height") { s.fog_height = v.as_num(&ctx)?.max(0.5) as f32; }
+                if let Some(v) = kw.get("fog_base_z") { s.fog_base_z = v.as_num(&ctx)? as f32; }
+                if let Some(v) = kw.get("fog_color") {
+                    let c = v.as_vec3(&ctx)?;
+                    s.fog_color = [c.x as f32, c.y as f32, c.z as f32];
+                }
+                if let Some(v) = kw.get("godrays") { s.godrays = v.as_num(&ctx)?.max(0.0) as f32; }
+                if let Some(v) = kw.get("godray_g") { s.godray_g = v.as_num(&ctx)?.clamp(-0.92, 0.92) as f32; }
+                if let Some(v) = kw.get("time") { self.scene.studio.time_sec = v.as_num(&ctx)? as f32; }
+                return Ok(Val::Bool(true));
+            }
             "light_area" => {
                 let pos_v = kw.get("pos").or_else(|| kw.get("at")).or_else(|| pos.first())
                     .ok_or(format!("{ctx}: missing pos=(x,y,z)"))?.as_vec3(&ctx)?;
@@ -1452,6 +1549,42 @@ impl<'a> Parser<'a> {
                 let gain = kw.get("gain").or_else(|| pos.get(1))
                     .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.24) as f32;
                 self.scene.studio.audio_cues.push(forma_core::AudioCue::Click { time_s: at, gain });
+                return Ok(Val::Bool(true));
+            }
+            "audio_pluck" => {
+                let at = kw.get("at").or_else(|| kw.get("time")).or_else(|| pos.first())
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let freq = kw.get("freq").or_else(|| pos.get(1))
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(293.66);
+                let dur = kw.get("dur").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(3.2);
+                let gain = kw.get("gain").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.22) as f32;
+                let pan = kw.get("pan").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0) as f32;
+                let bright = kw.get("bright").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.48) as f32;
+                self.scene.studio.audio_cues.push(forma_core::AudioCue::Pluck {
+                    time_s: at, freq_hz: freq, dur_s: dur, gain, pan, bright,
+                });
+                return Ok(Val::Bool(true));
+            }
+            "audio_flute" => {
+                let at = kw.get("at").or_else(|| kw.get("time")).or_else(|| pos.first())
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
+                let freq = kw.get("freq").or_else(|| pos.get(1))
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(587.33);
+                let dur = kw.get("dur").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(3.6);
+                let gain = kw.get("gain").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.16) as f32;
+                let pan = kw.get("pan").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0) as f32;
+                let vibrato = kw.get("vibrato").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0) as f32;
+                self.scene.studio.audio_cues.push(forma_core::AudioCue::Flute {
+                    time_s: at, freq_hz: freq, dur_s: dur, gain, pan, vibrato,
+                });
+                return Ok(Val::Bool(true));
+            }
+            "audio_ambient" => {
+                let gain = kw.get("gain").or_else(|| pos.first())
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.10) as f32;
+                let wind = kw.get("wind").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0) as f32;
+                let water = kw.get("water").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.65) as f32;
+                self.scene.studio.audio_cues.push(forma_core::AudioCue::Ambient { gain, wind, water });
                 return Ok(Val::Bool(true));
             }
             "bezier" => {
@@ -1797,6 +1930,121 @@ impl<'a> Parser<'a> {
                     .load_asset_mesh_with_opts(path_or_key, yup)
                     .map_err(|e| format!("{ctx}: {e}"))?
             }
+            "terrain" | "heightfield" => {
+                let sx = get_num_any(0, &["sx", "size_x", "w"], Some(140.0))?;
+                let sy = get_num_any(1, &["sy", "size_y", "d"], Some(sx))?;
+                let h = get_num_any(2, &["height", "h"], Some(32.0))?;
+                let segs_def = get_num_any(3, &["segs"], Some(84.0))?;
+                let segs_x = whole_count(kw.get("segs_x").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(segs_def), &ctx)?;
+                let segs_y = whole_count(kw.get("segs_y").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(segs_def), &ctx)?;
+                let seed = kw.get("seed").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(42.0) as u32;
+                let style = kw.get("style").map(|v| v.as_str(&ctx)).transpose()?.unwrap_or("valley");
+                let lake_r = kw.get("lake_r").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(18.0);
+                forma_core::nature::make_terrain(sx, sy, segs_x, segs_y, h, seed, style, lake_r, op_id)
+            }
+            "rock_spire" | "mountain" => {
+                let r = get_num_any(0, &["r", "radius"], Some(14.0))?;
+                let h = get_num_any(1, &["h", "height"], Some(48.0))?;
+                let segs = whole_count(get_num_any(2, &["segs", "segments"], Some(28.0))?, &ctx)?;
+                let seed = kw.get("seed").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(7.0) as u32;
+                let crag = kw.get("crag").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.85);
+                let twist = kw.get("twist").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(18.0);
+                forma_core::nature::make_rock_spire(r, h, segs, seed, crag, twist, op_id)
+            }
+            "eave_roof" | "pagoda_roof" => {
+                let r_out = get_num_any(0, &["r_out", "ro", "r"], Some(3.2))?;
+                let r_in = get_num_any(1, &["r_in", "ri"], Some(0.15))?;
+                let h = get_num_any(2, &["h", "height"], Some(1.8))?;
+                let sides = whole_count(get_num_any(3, &["sides", "segs"], Some(6.0))?, &ctx)?;
+                let flare = kw.get("flare").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.85);
+                let curve = kw.get("curve").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.55);
+                let thickness = kw.get("thickness").or_else(|| kw.get("t")).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.14);
+                forma_core::nature::make_eave_roof(r_out, r_in, h, sides, flare, curve, thickness, op_id)
+            }
+            "arch_bridge" => {
+                let length = get_num_any(0, &["length", "len", "l"], Some(11.0))?;
+                let width = get_num_any(1, &["width", "w"], Some(2.6))?;
+                let arch_h = get_num_any(2, &["arch_h", "h", "height"], Some(1.65))?;
+                let deck_t = kw.get("deck_t").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.42);
+                let posts = whole_count(kw.get("posts").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(7.0), &ctx)?;
+                forma_core::nature::make_arch_bridge(length, width, arch_h, deck_t, posts, op_id)
+            }
+            "tree" => {
+                let h = get_num_any(0, &["h", "height"], Some(7.5))?;
+                let spread = get_num_any(1, &["spread", "r"], Some(h * 0.62))?;
+                let leaves = whole_count(get_num_any(2, &["leaves", "leaf_count"], Some(1100.0))?, &ctx)?;
+                let trunk_r = kw.get("trunk_r").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or((h * 0.048).clamp(0.14, 0.55));
+                let (lean_x, lean_y) = if let Some(lv) = kw.get("lean") {
+                    match lv {
+                        Val::List(v) if v.len() >= 2 => (v[0].as_num(&ctx)?, v[1].as_num(&ctx)?),
+                        _ => (0.0, 0.0),
+                    }
+                } else {
+                    (
+                        kw.get("lean_x").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0),
+                        kw.get("lean_y").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0),
+                    )
+                };
+                let seed = kw.get("seed").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(11.0) as u32;
+                let time = kw.get("time").map(|v| v.as_num(&ctx)).transpose()?
+                    .unwrap_or_else(|| self.scene.get_scalar("time").unwrap_or(0.0));
+                let wind = kw.get("wind").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0);
+                let style = kw.get("style").map(|v| v.as_str(&ctx)).transpose()?.unwrap_or("maple");
+                forma_core::nature::make_tree(h, spread, trunk_r, leaves, lean_x, lean_y, seed, time, wind, style, op_id)
+            }
+            "scatter_leaves" => {
+                let count = whole_count(get_num_any(0, &["count", "n"], Some(480.0))?, &ctx)?;
+                let size = get_num_any(1, &["size"], Some(0.11))?;
+                let center = kw.get("center").map(|v| v.as_vec3(&ctx)).transpose()?.unwrap_or(Vec3::ZERO);
+                let span_def = kw.get("span").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(28.0);
+                let span_x = kw.get("span_x").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(span_def);
+                let span_y = kw.get("span_y").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(span_def);
+                let z_min = kw.get("z_min").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.02);
+                let z_max = kw.get("z_max").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(11.0);
+                let time = kw.get("time").map(|v| v.as_num(&ctx)).transpose()?
+                    .unwrap_or_else(|| self.scene.get_scalar("time").unwrap_or(0.0));
+                let seed = kw.get("seed").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(101.0) as u32;
+                let (wx, wy) = if let Some(wv) = kw.get("wind") {
+                    match wv {
+                        Val::List(v) if v.len() >= 2 => (v[0].as_num(&ctx)?, v[1].as_num(&ctx)?),
+                        _ => (0.85, -0.35),
+                    }
+                } else {
+                    (
+                        kw.get("wind_x").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.85),
+                        kw.get("wind_y").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(-0.35),
+                    )
+                };
+                forma_core::nature::make_scatter_leaves(count, center, span_x, span_y, z_min, z_max, size, time, seed, wx, wy, op_id)
+            }
+            "scatter_particles" => {
+                let count = whole_count(get_num_any(0, &["count", "n"], Some(450.0))?, &ctx)?;
+                let radius = get_num_any(1, &["r", "radius"], Some(0.032))?;
+                let center = kw.get("center").map(|v| v.as_vec3(&ctx)).transpose()?.unwrap_or(Vec3::ZERO);
+                let span_def = kw.get("span").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(30.0);
+                let span_x = kw.get("span_x").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(span_def);
+                let span_y = kw.get("span_y").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(span_def);
+                let z_min = kw.get("z_min").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.25);
+                let z_max = kw.get("z_max").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(9.5);
+                let time = kw.get("time").map(|v| v.as_num(&ctx)).transpose()?
+                    .unwrap_or_else(|| self.scene.get_scalar("time").unwrap_or(0.0));
+                let seed = kw.get("seed").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(202.0) as u32;
+                let rise = kw.get("rise").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.32);
+                let col = kw.get("color").map(|v| v.as_vec3(&ctx)).transpose()?.unwrap_or(Vec3::new(1.0, 0.78, 0.34));
+                let emission = kw.get("emission").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(22.0) as f32;
+                forma_core::nature::make_scatter_particles(
+                    count, center, span_x, span_y, z_min, z_max, radius, time, seed, rise,
+                    [col.x as f32, col.y as f32, col.z as f32], emission, op_id,
+                )
+            }
+            "waterfall" => {
+                let w = get_num_any(0, &["w", "width"], Some(4.5))?;
+                let h = get_num_any(1, &["h", "height"], Some(26.0))?;
+                let d = get_num_any(2, &["d", "depth"], Some(4.0))?;
+                let segs = whole_count(kw.get("segs").or_else(|| kw.get("segments")).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(14.0), &ctx)?;
+                let seed = kw.get("seed").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(77.0) as u32;
+                forma_core::nature::make_waterfall(w, h, d, segs, seed, op_id)
+            }
             _ => {
                 let mut known: Vec<&str> = CALL_NAMES.to_vec();
                 known.extend_from_slice(PIPE_OP_NAMES);
@@ -1809,7 +2057,7 @@ impl<'a> Parser<'a> {
             let rv = rot.as_vec3(&ctx)?;
             mesh.rotate_deg(rv.x, rv.y, rv.z);
         }
-        if name != "arc_tube" {
+        if name != "arc_tube" && name != "scatter_leaves" && name != "scatter_particles" {
             if let Some(at) = kw.get("at").or_else(|| kw.get("center")) {
                 let pts = at.as_vec3_list(&ctx)?;
                 if pts.len() > MAX_BATCH_POINTS {
@@ -2068,6 +2316,12 @@ impl<'a> Parser<'a> {
                 let em_v = kw.get("emission").map(|v| v.as_vec3(&ctx)).transpose()?.unwrap_or(Vec3::ZERO);
                 let emission_strength = kw.get("emission_strength").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(if em_v.len_sq() > 1e-8 { 1.0 } else { 0.0 }) as f32;
                 let micro_roughness = kw.get("micro_roughness").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0) as f32;
+                let subsurface = kw.get("subsurface").or_else(|| kw.get("sss")).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0) as f32;
+                let shader = match kw.get("shader") {
+                    Some(v) => forma_core::Material::parse_shader(v.as_str(&ctx)?).map_err(|e| format!("{ctx}: {e}"))?,
+                    None => 0,
+                };
+                let shader_scale = kw.get("shader_scale").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.0) as f32;
                 let mat = forma_core::Material {
                     name: mname,
                     color: [col_v.x as f32, col_v.y as f32, col_v.z as f32, 1.0],
@@ -2080,6 +2334,9 @@ impl<'a> Parser<'a> {
                     ior: ior.clamp(1.01, 3.0),
                     transmission: transmission.clamp(0.0, 1.0),
                     micro_roughness: micro_roughness.clamp(0.0, 0.5),
+                    subsurface: subsurface.clamp(0.0, 2.0),
+                    shader,
+                    shader_scale: shader_scale.clamp(0.02, 50.0),
                 };
                 mesh.assign_material(mat, tag_filter);
                 Ok(mesh)

@@ -66,6 +66,28 @@ pub fn eval_script(scene: &mut Scene, dialect: Dialect, src: &str) -> Result<Obs
     }
 }
 
+/// Fast transactional evaluation for multi-frame film rendering (skips post-eval topological
+/// self-intersection / invariant audit when `strict_manifold == false`).
+pub fn eval_script_fast(scene: &mut Scene, dialect: Dialect, src: &str) -> Result<(), String> {
+    let tx = scene.begin_transaction();
+    scene.take_notes();
+    scene.take_warnings();
+    let res = match dialect {
+        Dialect::Pipe => pipeline::eval_pipe(scene, src),
+        Dialect::Compact => compact::eval_compact(scene, src),
+    };
+    match res {
+        Ok(()) => {
+            scene.commit_transaction(tx);
+            Ok(())
+        }
+        Err(err) => {
+            scene.abort_transaction(tx);
+            Err(err)
+        }
+    }
+}
+
 /// Formal GBNF grammar for zero-syntax-error constrained decoding (llama.cpp / XGrammar / vLLM).
 pub const SPEC_PIPE_GBNF: &str = include_str!("../../../grammar/forma_pipe.gbnf");
 
