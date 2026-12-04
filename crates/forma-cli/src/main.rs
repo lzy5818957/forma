@@ -12,11 +12,13 @@ use forma_core::audio::{synthesize_audio, write_wav};
 use forma_core::pathtrace::active_compute_backend;
 use forma_core::postfx::{compose_laser_wipe, draw_hud_badge};
 use forma_core::video::{encode_jpeg_rgb, write_video};
-use forma_core::{ComputeDevice, RenderMode, Scene, Unit};
+use forma_core::{AudioCue, ComputeDevice, RenderMode, Scene, Unit};
 use forma_lang::{eval_script, eval_script_fast, spec_topic, Dialect, SPEC_COMPACT, SPEC_PIPE, SPEC_PIPE_GBNF};
 use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{mpsc, Mutex};
 use std::time::Instant;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -484,8 +486,239 @@ fn main() {
         let t0 = Instant::now();
 
         let mut jpeg_frames: Vec<Vec<u8>> = Vec::with_capacity(n_frames);
-        let mut last_cues = Vec::new();
+        let mut last_cues: Vec<AudioCue> = Vec::new();
 
+        #[cfg(target_os = "macos")]
+        let use_hetero_pipeline = !breakdown
+            && n_frames >= 2
+            && compute_device != ComputeDevice::Cpu
+            && forma_core::gpu_metal::metal_device_summary().is_some();
+        #[cfg(not(target_os = "macos"))]
+        let use_hetero_pipeline = false;
+
+        #[cfg(target_os = "macos")]
+        if use_hetero_pipeline {
+            // =========================================================================
+            // True Heterogeneous All-CPU + All-GPU Work-Stealing Async Film Pipeline!
+            // - Prefetch CPU threads pre-build upcoming scenes + parallel SAH-BVHs off the GPU critical path
+            // - Metal GPU Stream runs zero-bubble back-to-back single-command-buffer GPU frames
+            // - Async JPEG thread encodes completed GPU frames while GPU already traces frame N+1
+            // - In Auto/Hybrid mode, ALL remaining CPU cores simultaneously steal & trace whole frames
+            //   (finished with unified 3ms Metal GPU Post-FX for 100% seamless frame-to-frame parity!)
+            // =========================================================================
+            let n_cpu = std::thread::available_parallelism().map(|v| v.get()).unwrap_or(4);
+            let run_cpu_worker = compute_device == ComputeDevice::Auto && n_cpu >= 4 && n_frames >= 4;
+            let prefetch_workers = if run_cpu_worker { 2usize } else { 2usize.min(n_cpu.max(1)) };
+            let cpu_trace_threads = if run_cpu_worker {
+                n_cpu.saturating_sub(prefetch_workers + 2).max(2)
+            } else {
+                0
+            };
+
+            let next_idx = AtomicUsize::new(0);
+            let done_count = AtomicUsize::new(0);
+            let gpu_done = AtomicUsize::new(0);
+            let cpu_done = AtomicUsize::new(0);
+            let abort = AtomicBool::new(false);
+            let first_err: Mutex<Option<String>> = Mutex::new(None);
+            let cues_slot: Mutex<Option<Vec<AudioCue>>> = Mutex::new(None);
+            let slots: Mutex<Vec<Option<Vec<u8>>>> = Mutex::new(vec![None; n_frames]);
+
+            let build_frame = |idx: usize| -> Result<forma_core::pathtrace::PreparedFrame, String> {
+                let f = f_start + idx;
+                let mut scene = Scene::new();
+                scene.strict_manifold = strict;
+                if let Some(u) = unit {
+                    scene.unit = u;
+                }
+                inject_time_vars(&mut scene, f, total, fps);
+                if strict {
+                    eval_script(&mut scene, dialect, &src).map(|_| ())?;
+                } else {
+                    eval_script_fast(&mut scene, dialect, &src)?;
+                }
+                if force_no_denoise {
+                    scene.studio.post.denoise = false;
+                }
+                if idx == 0 {
+                    *cues_slot.lock().unwrap() = Some(scene.studio.audio_cues.clone());
+                }
+                scene
+                    .prepare_pbr_frame(None, mode)
+                    .map_err(|e| format!("prepare frame {f}: {e}"))
+            };
+
+            let record_done = |idx: usize, jpg: Vec<u8>, is_gpu: bool| {
+                slots.lock().unwrap()[idx] = Some(jpg);
+                if is_gpu {
+                    gpu_done.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    cpu_done.fetch_add(1, Ordering::Relaxed);
+                }
+                let done = done_count.fetch_add(1, Ordering::Relaxed) + 1;
+                if done % 10 == 0 || done == n_frames {
+                    let g = gpu_done.load(Ordering::Relaxed);
+                    let c = cpu_done.load(Ordering::Relaxed);
+                    if run_cpu_worker {
+                        eprintln!(
+                            "forma film: frame {done}/{n_frames} ({:.1}s elapsed | GPU={g} CPU={c})",
+                            t0.elapsed().as_secs_f64()
+                        );
+                    } else {
+                        eprintln!(
+                            "forma film: frame {done}/{n_frames} ({:.1}s elapsed)",
+                            t0.elapsed().as_secs_f64()
+                        );
+                    }
+                }
+            };
+
+            let set_err = |msg: String| {
+                abort.store(true, Ordering::Relaxed);
+                let mut g = first_err.lock().unwrap();
+                if g.is_none() {
+                    *g = Some(msg);
+                }
+            };
+
+            let (tx_prep, rx_prep) = mpsc::sync_channel::<(usize, forma_core::pathtrace::PreparedFrame)>(2);
+            let (tx_jpg, rx_jpg) = mpsc::sync_channel::<(usize, Vec<u8>)>(3);
+
+            std::thread::scope(|scope| {
+                // 1. CPU Prefetch Threads feeding Metal GPU continuously (zero GPU bubbles!)
+                for _ in 0..prefetch_workers {
+                    let tx = tx_prep.clone();
+                    let next_ref = &next_idx;
+                    let abort_ref = &abort;
+                    let build_ref = &build_frame;
+                    let err_ref = &set_err;
+                    scope.spawn(move || loop {
+                        if abort_ref.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= n_frames {
+                            break;
+                        }
+                        match build_ref(idx) {
+                            Ok(pf) => {
+                                if tx.send((idx, pf)).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                err_ref(e);
+                                break;
+                            }
+                        }
+                    });
+                }
+                drop(tx_prep);
+
+                // 2. Async JPEG Encoder Thread for completed Metal GPU frames
+                let rec_jpg = &record_done;
+                let jpg_handle = scope.spawn(move || {
+                    for (idx, rgb) in rx_jpg {
+                        let jpg = encode_jpeg_rgb(w, h, &rgb, jpeg_quality);
+                        rec_jpg(idx, jpg, true);
+                    }
+                });
+
+                // 3. Concurrent All-CPU Work-Stealing Render Stream (runs simultaneously alongside Metal GPU!)
+                let cpu_handle = if run_cpu_worker {
+                    let next_ref = &next_idx;
+                    let abort_ref = &abort;
+                    let build_ref = &build_frame;
+                    let err_ref = &set_err;
+                    let rec_cpu = &record_done;
+                    let gpu_done_ref = &gpu_done;
+                    let cpu_done_ref = &cpu_done;
+                    Some(scope.spawn(move || loop {
+                        if abort_ref.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        // Dynamic throughput tail-guard: stop stealing whole frames near film end so zero CPU tail stall!
+                        let cur = next_ref.load(Ordering::Relaxed);
+                        let g_cnt = gpu_done_ref.load(Ordering::Relaxed);
+                        let c_cnt = cpu_done_ref.load(Ordering::Relaxed);
+                        let tail_guard = if c_cnt > 0 {
+                            (g_cnt / c_cnt).clamp(4, 16) + 1
+                        } else {
+                            10
+                        };
+                        if cur + tail_guard >= n_frames {
+                            break;
+                        }
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= n_frames {
+                            break;
+                        }
+                        match build_ref(idx) {
+                            Ok(pf) => match pf.render_cpu_only(w, h, samples, Some(cpu_trace_threads)) {
+                                Ok(rgb) => {
+                                    let jpg = encode_jpeg_rgb(w, h, &rgb, jpeg_quality);
+                                    rec_cpu(idx, jpg, false);
+                                }
+                                Err(e) => {
+                                    err_ref(format!("cpu frame {}: {e}", f_start + idx));
+                                    break;
+                                }
+                            },
+                            Err(e) => {
+                                err_ref(e);
+                                break;
+                            }
+                        }
+                    }))
+                } else {
+                    None
+                };
+
+                // 4. Dedicated Zero-Bubble Metal GPU Dispatch Loop on Main Thread
+                for (idx, pf) in rx_prep {
+                    if abort.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    match pf.render_gpu_only(w, h, samples) {
+                        Ok(rgb) => {
+                            if tx_jpg.send((idx, rgb)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            set_err(format!("gpu frame {}: {e}", f_start + idx));
+                            break;
+                        }
+                    }
+                }
+                drop(tx_jpg);
+
+                let _ = jpg_handle.join();
+                if let Some(ch) = cpu_handle {
+                    let _ = ch.join();
+                }
+            });
+
+            if let Some(err) = first_err.into_inner().unwrap() {
+                eprintln!("ERR: {err}");
+                process::exit(1);
+            }
+            if let Some(cues) = cues_slot.into_inner().unwrap() {
+                last_cues = cues;
+            }
+            let filled = slots.into_inner().unwrap();
+            for (idx, opt) in filled.into_iter().enumerate() {
+                match opt {
+                    Some(jpg) => jpeg_frames.push(jpg),
+                    None => {
+                        eprintln!("ERR: internal pipeline missing frame {}", f_start + idx);
+                        process::exit(1);
+                    }
+                }
+            }
+        }
+
+        if !use_hetero_pipeline {
         for (idx, f) in (f_start..=f_end).enumerate() {
             let mut scene = Scene::new();
             scene.strict_manifold = strict;
@@ -613,6 +846,7 @@ fn main() {
                     t0.elapsed().as_secs_f64()
                 );
             }
+        }
         }
 
         let dur_s = n_frames as f64 / (fps.max(1) as f64);

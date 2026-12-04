@@ -249,6 +249,23 @@ impl Scene {
         self.render_pbr_rgb_with_device(part_opt, width, height, samples, mode, ComputeDevice::Auto)
     }
 
+    /// Build a reusable `PreparedFrame` (parallel normals + parallel SAH-BVH + pre-packed GPU buffers)
+    /// for zero-bubble async multi-frame film pipelining and heterogeneous CPU+GPU rendering.
+    pub fn prepare_pbr_frame(
+        &self,
+        part_opt: Option<&str>,
+        mode: RenderMode,
+    ) -> Result<crate::pathtrace::PreparedFrame, SceneError> {
+        let parts = self.collect_render_parts(part_opt)?;
+        let mut studio = self.studio.clone();
+        if studio.time_sec == 0.0 {
+            if let Some(t) = self.get_scalar("time") {
+                studio.time_sec = t as f32;
+            }
+        }
+        crate::pathtrace::prepare_studio_frame(&parts, &studio, mode).map_err(SceneError::OpFailed)
+    }
+
     /// Physically-based path-traced render (Pbr / Clay / Wireframe) to sRGB8 pixel buffer on `device`.
     pub fn render_pbr_rgb_with_device(
         &self,

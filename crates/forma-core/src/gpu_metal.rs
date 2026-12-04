@@ -679,6 +679,119 @@ pub fn metal_device_summary() -> Option<String> {
     Some(format!("{} ({} Metal GPU{})", names.join(" + "), names.len(), if names.len() > 1 { "s" } else { "" }))
 }
 
+/// Trace a contiguous horizontal band `[y_offset .. y_offset + y_count]` across ALL available
+/// Metal GPUs, returning raw float4 G-buffers (`hdr`, `albedo`, `normal_depth`) for hybrid CPU+GPU merging.
+#[allow(clippy::too_many_arguments)]
+pub fn trace_metal_band_f4(
+    nodes: &[GpuBvhNode],
+    tris: &[GpuTri],
+    mats: &[GpuMat],
+    areas: &[GpuAreaLight],
+    spots: &[GpuSpotLight],
+    points: &[GpuPointLight],
+    base_params: GpuParams,
+) -> Result<(Vec<[f32; 4]>, Vec<[f32; 4]>, Vec<[f32; 4]>), String> {
+    let eng = METAL_ENGINE
+        .get_or_init(init_metal_engine)
+        .as_ref()
+        .map_err(|e| e.clone())?;
+    let w = base_params.width as usize;
+    let total_rows = base_params.y_count as usize;
+    if total_rows == 0 {
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
+    }
+    let n_devs = eng.devices.len();
+    if n_devs == 1 {
+        return dispatch_trace_band(&eng.devices[0], nodes, tris, mats, areas, spots, points, base_params);
+    }
+    let total_px = w * total_rows;
+    let mut hdr_all = vec![[0.0f32; 4]; total_px];
+    let mut alb_all = vec![[0.0f32; 4]; total_px];
+    let mut nrm_all = vec![[0.0f32; 4]; total_px];
+    let rows_per_gpu = total_rows.div_ceil(n_devs);
+    let results: Vec<Result<(usize, usize, Vec<[f32; 4]>, Vec<[f32; 4]>, Vec<[f32; 4]>), String>> =
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(n_devs);
+            for (gi, ctx) in eng.devices.iter().enumerate() {
+                let local_y = gi * rows_per_gpu;
+                if local_y >= total_rows {
+                    continue;
+                }
+                let y_count = (local_y + rows_per_gpu).min(total_rows) - local_y;
+                let mut p = base_params;
+                p.y_offset = base_params.y_offset + local_y as u32;
+                p.y_count = y_count as u32;
+                handles.push(scope.spawn(move || {
+                    dispatch_trace_band(ctx, nodes, tris, mats, areas, spots, points, p)
+                        .map(|(hc, ac, nc)| (local_y, y_count, hc, ac, nc))
+                }));
+            }
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+    for res in results {
+        let (local_y, y_count, hc, ac, nc) = res?;
+        let dst = local_y * w;
+        let len = y_count * w;
+        hdr_all[dst..dst + len].copy_from_slice(&hc);
+        alb_all[dst..dst + len].copy_from_slice(&ac);
+        nrm_all[dst..dst + len].copy_from_slice(&nc);
+    }
+    Ok((hdr_all, alb_all, nrm_all))
+}
+
+/// Run full-frame Metal GPU A-Trous Denoise + Kawase Starlight Glare + Separable Bloom + AgX sRGB8
+/// on pre-accumulated float4 G-buffers (used to unify Hybrid GPU+CPU bands and CPU-stolen film frames!).
+pub fn run_metal_postfx_rgb(
+    hdr_all: &[[f32; 4]],
+    alb_all: &[[f32; 4]],
+    nrm_all: &[[f32; 4]],
+    w: usize,
+    h: usize,
+    post: &crate::studio::PostConfig,
+    fade: f32,
+) -> Result<Vec<u8>, String> {
+    let eng = METAL_ENGINE
+        .get_or_init(init_metal_engine)
+        .as_ref()
+        .map_err(|e| e.clone())?;
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let res = (|| -> Result<Vec<u8>, String> {
+            let ctx = &eng.devices[0];
+            let b_hdr = new_buffer_bytes(ctx.device, hdr_all)?;
+            let b_alb = new_buffer_bytes(ctx.device, alb_all)?;
+            let b_nrm = new_buffer_bytes(ctx.device, nrm_all)?;
+            let cmd = msg0(ctx.queue, "commandBuffer");
+            if cmd.is_null() {
+                return Err("Metal failed to create postfx commandBuffer".into());
+            }
+            let (b_rgb, temps) = encode_gpu_postfx_pipeline(ctx, cmd, b_hdr, b_alb, b_nrm, w, h, post, fade)?;
+            msg0_void(cmd, "commit");
+            msg0_void(cmd, "waitUntilCompleted");
+            let status = msg0_usize(cmd, "status");
+            let out = if status == 5 {
+                Err(format!("Metal postfx failed on {}: {}", ctx.name, nserror_desc(msg0(cmd, "error"))))
+            } else {
+                let p_rgb = msg0(b_rgb, "contents") as *const u8;
+                Ok(std::slice::from_raw_parts(p_rgb, w * h * 3).to_vec())
+            };
+            for b in [b_hdr, b_alb, b_nrm] {
+                if !b.is_null() {
+                    msg0_void(b, "release");
+                }
+            }
+            for b in temps {
+                if !b.is_null() {
+                    msg0_void(b, "release");
+                }
+            }
+            out
+        })();
+        objc_autoreleasePoolPop(pool);
+        res
+    }
+}
+
 /// End-to-end 100% GPU rendering across ALL available Metal GPUs:
 /// Path Tracing -> 4-Pass GPU A-Trous Denoise -> GPU Kawase Starlight Glare -> GPU Bloom -> GPU AgX -> sRGB8!
 #[allow(clippy::too_many_arguments)]

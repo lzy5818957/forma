@@ -6,21 +6,21 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ComputeDevice {
-    /// Automatically utilize ALL available GPUs (Metal on macOS), falling back to multi-threaded CPU.
+    /// Automatically utilize ALL available GPUs + ALL CPU cores in heterogeneous hybrid parallel mode.
     Auto,
-    /// Require GPU compute acceleration (errors if no GPU is available).
+    /// Require GPU compute acceleration only (errors if no GPU is available).
     Gpu,
-    /// Force multi-threaded CPU path tracing.
+    /// Force multi-threaded CPU path tracing only.
     Cpu,
 }
 
 impl ComputeDevice {
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.trim().to_lowercase().as_str() {
-            "auto" | "all" => Ok(Self::Auto),
+            "auto" | "all" | "hybrid" | "both" => Ok(Self::Auto),
             "gpu" | "metal" => Ok(Self::Gpu),
             "cpu" => Ok(Self::Cpu),
-            other => Err(format!("unknown device '{other}' (expected auto, gpu, or cpu)")),
+            other => Err(format!("unknown device '{other}' (expected auto, hybrid, gpu, or cpu)")),
         }
     }
 }
