@@ -526,12 +526,12 @@ kernel void kernel_pathtrace(
                 if ((tri.edge_mask & 1u) != 0u) min_d = min(min_d, hit.v * area2 / max(length(e1), 1e-7f));
                 if ((tri.edge_mask & 2u) != 0u) min_d = min(min_d, wb * area2 / max(length(e2 - e1), 1e-7f));
                 if ((tri.edge_mask & 4u) != 0u) min_d = min(min_d, hit.u * area2 / max(length(e2), 1e-7f));
-                float thick = max(hit.t * 0.00145f, 1e-5f);
+                float thick = max(hit.t * 0.00058f, 1e-5f);
                 float ef = clamp(1.0f - min_d / thick, 0.0f, 1.0f);
                 float eg = ef * ef * (3.0f - 2.0f * ef);
                 float fr = pow(clamp(1.0f - max(dot(-rd, n), 0.0f), 0.0f, 1.0f), 3.0f);
-                float3 core = float3(0.018f, 0.026f, 0.042f) + float3(0.05f, 0.08f, 0.12f) * fr;
-                float3 wire = float3(1.85f, 2.35f, 2.85f);
+                float3 core = float3(0.015f, 0.022f, 0.036f) + float3(0.04f, 0.065f, 0.10f) * fr;
+                float3 wire = float3(1.55f, 2.05f, 2.55f);
                 float3 surf = mix(core, wire, eg);
                 sample_c += surf * weight;
                 if (b == 0u) sample_a = surf;

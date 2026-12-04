@@ -1338,15 +1338,15 @@ fn trace_wireframe(sc: &PreparedScene, mut ro: F3, mut rd: F3, _rng: &mut Rng) -
         // edge v2-v0 has opposite barycentric coord u
         if (tri.edge_mask & 4) != 0 { min_d = min_d.min(hit.u * area2 / len20); }
 
-        // Screen-space thickness scaled by hit distance so edges stay crisp at any zoom
-        let wire_thick = (hit.t * 0.00145).max(1e-5);
+        // Screen-space thickness scaled by hit distance so edges stay crisp at any zoom (even on 150k-tri CAD meshes!)
+        let wire_thick = (hit.t * 0.00058).max(1e-5);
         let edge_factor = (1.0 - (min_d / wire_thick)).clamp(0.0, 1.0);
         let edge_glow = edge_factor * edge_factor * (3.0 - 2.0 * edge_factor);
 
         // Dark obsidian metallic core + glowing ice-platinum wireframe lines
         let fres = (1.0 - (-rd.dot(n)).max(0.0)).powi(3);
-        let core_col = F3(0.018, 0.026, 0.042).add(F3(0.05, 0.08, 0.12).mul(fres));
-        let wire_col = F3(1.85, 2.35, 2.85);
+        let core_col = F3(0.015, 0.022, 0.036).add(F3(0.04, 0.065, 0.10).mul(fres));
+        let wire_col = F3(1.55, 2.05, 2.55);
         let surf = core_col.mul(1.0 - edge_glow).add(wire_col.mul(edge_glow));
         radiance = radiance.add(surf.mul(weight));
         if bounce == 0 {
@@ -1457,8 +1457,8 @@ pub fn render_studio_rgb_with_device(
         }
         RenderMode::Wireframe => {
             post_cfg.streaks_strength = 0.0;
-            post_cfg.bloom_strength = 0.24;
-            post_cfg.bloom_threshold = 0.9;
+            post_cfg.bloom_strength = 0.14;
+            post_cfg.bloom_threshold = 1.05;
             post_cfg.denoise = false; // Keep pixel-sharp glowing wireframe edges razor crisp!
         }
     }
