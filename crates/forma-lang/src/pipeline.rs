@@ -344,6 +344,7 @@ fn max_call_positional(name: &str) -> Option<usize> {
         "camera" => 2,
         "world" => 2,
         "sky" => 0,
+        "instances" => 2,
         "light_area" => 4,
         "light_spot" => 3,
         "light_point" => 2,
@@ -407,7 +408,7 @@ fn max_pipe_positional(op_name: &str) -> Option<usize> {
         "decimate" | "lod" | "remesh" => 1,
         "flat" => 0,
         "smooth" | "unwrap" | "uv" => 2,
-        "solidify" | "deform" | "bisect" => 3,
+        "solidify" | "deform" | "bisect" | "wind" | "wind_sway" => 3,
         _ => return None,
     })
 }
@@ -430,7 +431,7 @@ const CALL_NAMES: &[&str] = &[
     "bspline", "clearance", "section", "checkpoint", "rollback", "undo", "units", "unit", "del", "remove", "sqrt", "sin",
     "cos", "tan", "asin", "acos", "atan", "atan2", "abs", "deg", "rad",
     "min", "max", "clamp", "lerp", "mix", "smoothstep", "pow", "step", "select",
-    "camera", "world", "sky", "light_area", "light_spot", "light_point", "post", "title",
+    "camera", "world", "sky", "instances", "light_area", "light_spot", "light_point", "post", "title",
     "audio_pad", "audio_impact", "audio_chime", "audio_riser", "audio_click",
     "audio_pluck", "audio_flute", "audio_ambient",
     "terrain", "heightfield", "rock_spire", "mountain", "eave_roof", "pagoda_roof",
@@ -441,7 +442,7 @@ const PIPE_OP_NAMES: &[&str] = &[
     "add", "union", "cut", "sub", "diff", "intersect", "bevel", "shell", "extrude", "inset", "subsurf",
     "subdiv", "move", "translate", "rot", "rotate", "scale", "align_z0", "align", "on", "place_on", "mat", "material",
     "color", "mirror", "pattern_linear", "array", "pattern_radial", "radial", "decimate", "lod", "smooth", "flat",
-    "solidify", "deform", "unwrap", "uv", "remesh", "bisect",
+    "solidify", "deform", "unwrap", "uv", "remesh", "bisect", "wind", "wind_sway",
 ];
 
 /// " — did you mean 'x'?" for the closest known name, plus the full list of accepted names.
@@ -482,6 +483,10 @@ fn allowed_call_kwargs(name: &str) -> Option<&'static [&'static str]> {
             "fog_density", "fog_height", "fog_base_z", "fog_color",
             "godrays", "godray_g", "time",
             "hdri", "hdri_rot", "hdri_strength",
+        ],
+        "instances" => &[
+            "path", "file", "transforms", "data",
+            "wind_strength", "wind", "wind_speed", "speed", "wind_scale", "scale", "dir", "time",
         ],
         "light_area" => &["pos", "at", "target", "width", "w", "height", "h", "size", "color", "strength", "energy", "gradient", "visible"],
         "light_spot" => &["pos", "at", "target", "color", "energy", "strength", "angle", "blend", "radius"],
@@ -582,6 +587,7 @@ fn allowed_pipe_kwargs(op_name: &str) -> Option<&'static [&'static str]> {
         "unwrap" | "uv" => &["angle", "margin"],
         "remesh" => &["voxel_size", "size"],
         "bisect" => &["normal", "offset", "clear_inner"],
+        "wind" | "wind_sway" => &["strength", "speed", "scale", "dir", "flutter", "time"],
         _ => return None,
     })
 }
@@ -1354,6 +1360,38 @@ impl<'a> Parser<'a> {
                 self.scene.studio.world_strength = str_v.max(0.0);
                 return Ok(Val::Bool(true));
             }
+            "instances" => {
+                let path = kw.get("path").or_else(|| kw.get("file")).or_else(|| pos.first())
+                    .ok_or(format!("{ctx}: missing mesh path"))?.as_str(&ctx)?.to_string();
+                let transforms_path = kw.get("transforms").or_else(|| kw.get("data")).or_else(|| pos.get(1))
+                    .ok_or(format!("{ctx}: missing transforms .bin path"))?.as_str(&ctx)?.to_string();
+                let wind_strength = kw.get("wind_strength").or_else(|| kw.get("wind"))
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0) as f32;
+                let wind_speed = kw.get("wind_speed").or_else(|| kw.get("speed"))
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(1.8) as f32;
+                let wind_scale = kw.get("wind_scale").or_else(|| kw.get("scale"))
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.04) as f32;
+                let wind_dir = if let Some(dv) = kw.get("dir") {
+                    match dv {
+                        Val::List(v) if v.len() >= 2 => [v[0].as_num(&ctx)? as f32, v[1].as_num(&ctx)? as f32],
+                        _ => [0.88, 0.48],
+                    }
+                } else {
+                    [0.88, 0.48]
+                };
+                let time_sec = kw.get("time").map(|v| v.as_num(&ctx)).transpose()?
+                    .unwrap_or_else(|| self.scene.get_scalar("time").unwrap_or(0.0)) as f32;
+                self.scene.studio.instances.push(forma_core::studio::InstanceGroup {
+                    path,
+                    transforms_path,
+                    wind_strength,
+                    wind_speed,
+                    wind_scale,
+                    wind_dir,
+                    time_sec,
+                });
+                return Ok(Val::Bool(true));
+            }
             "sky" => {
                 let s = &mut self.scene.studio.sky;
                 s.enabled = kw.get("enabled").map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(true);
@@ -1675,7 +1713,7 @@ impl<'a> Parser<'a> {
             | "pattern_linear" | "pattern_radial" | "array" | "radial"
             | "mat" | "material" | "color"
             | "decimate" | "lod" | "smooth" | "flat" | "solidify" | "deform"
-            | "unwrap" | "uv" | "remesh" | "bisect" => {
+            | "unwrap" | "uv" | "remesh" | "bisect" | "wind" | "wind_sway" => {
                 if pos.is_empty() {
                     return Err(format!("{ctx}: requires target mesh as first argument (or use `mesh | {name}(...)`)"));
                 }
@@ -2471,6 +2509,26 @@ impl<'a> Parser<'a> {
                 let offset = kw.get("offset").or_else(|| pos.get(1)).map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.0);
                 let clear_inner = kw.get("clear_inner").or_else(|| pos.get(2)).map(|v| v.as_bool(&ctx)).transpose()?.unwrap_or(false);
                 forma_core::remesh::bisect_mesh(&mesh, n, offset, clear_inner, op_id).map_err(|e| format!("{ctx}: {e}"))
+            }
+            "wind" | "wind_sway" => {
+                let strength = kw.get("strength").or_else(|| pos.first())
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.35);
+                let speed = kw.get("speed").or_else(|| pos.get(1))
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(2.0);
+                let scale = kw.get("scale").or_else(|| pos.get(2))
+                    .map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.05);
+                let dir = if let Some(dv) = kw.get("dir") {
+                    match dv {
+                        Val::List(v) if v.len() >= 2 => (v[0].as_num(&ctx)?, v[1].as_num(&ctx)?),
+                        _ => (1.0, 0.25),
+                    }
+                } else {
+                    (1.0, 0.25)
+                };
+                let flutter = kw.get("flutter").map(|v| v.as_num(&ctx)).transpose()?.unwrap_or(0.08);
+                let time = kw.get("time").map(|v| v.as_num(&ctx)).transpose()?
+                    .unwrap_or_else(|| self.scene.get_scalar("time").unwrap_or(0.0));
+                Ok(forma_core::deform::apply_wind(&mesh, strength, speed, scale, dir, flutter, time))
             }
             _ => Err(format!("{ctx}: unknown pipeline op '{op_name}'{}", unknown_name_hint(op_name, PIPE_OP_NAMES))),
         }

@@ -746,11 +746,63 @@ fn read_gltf_parsed(
                 None
             };
 
+            // Optional COLOR_0 attribute R-channel -> per-vertex wind sway weight `[0..1]`
+            let color_wind: Option<Vec<f32>> = if let Some(c_acc_i) = attrs.get("COLOR_0").and_then(|v| v.as_u64()) {
+                let acc = accessors.get(c_acc_i as usize);
+                let ctype = acc.and_then(|a| a.get("componentType")).and_then(|v| v.as_u64()).unwrap_or(0);
+                let ncomp: usize = match acc.and_then(|a| a.get("type")).and_then(|v| v.as_str()) {
+                    Some("VEC3") => 3,
+                    Some("VEC4") => 4,
+                    _ => 0,
+                };
+                let comp_b: usize = match ctype {
+                    5126 => 4,
+                    5123 => 2,
+                    5121 => 1,
+                    _ => 0,
+                };
+                let elem_b = ncomp * comp_b;
+                if elem_b > 0 {
+                    if let Ok((cbuf, ccnt, coff, cstride, _)) = accessor_info(c_acc_i as usize, elem_b) {
+                        let cend = ccnt
+                            .checked_sub(1)
+                            .and_then(|l| l.checked_mul(cstride))
+                            .and_then(|s| coff.checked_add(s))
+                            .and_then(|e| e.checked_add(elem_b));
+                        if ccnt == pos_count && cstride >= elem_b && cend.map_or(false, |e| e <= cbuf.len()) {
+                            let mut ws = Vec::with_capacity(ccnt);
+                            for i in 0..ccnt {
+                                let o = coff + i * cstride;
+                                let r = match ctype {
+                                    5126 => f32::from_le_bytes([cbuf[o], cbuf[o + 1], cbuf[o + 2], cbuf[o + 3]]),
+                                    5123 => u16::from_le_bytes([cbuf[o], cbuf[o + 1]]) as f32 * (1.0 / 65535.0),
+                                    5121 => cbuf[o] as f32 * (1.0 / 255.0),
+                                    _ => 0.0,
+                                };
+                                ws.push(r.clamp(0.0, 1.0));
+                            }
+                            Some(ws)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             // Preserve UV & sculpted normal seams on textured assets; weld untextured CAD solids watertight
             // (per-corner face.uvs are still preserved even on welded solids!).
-            let preserve_seams = gltf_has_textures;
+            let preserve_seams = gltf_has_textures || color_wind.is_some();
             if !preserve_seams || norm_data.is_none() {
                 all_have_normals = false;
+            }
+            if color_wind.is_some() && out.wind_weights.len() < out.verts.len() {
+                out.wind_weights.resize(out.verts.len(), 0.0);
             }
 
             let mut local_v: Vec<usize> = Vec::with_capacity(pos_count);
@@ -772,6 +824,11 @@ fn read_gltf_parsed(
                     let id = out.add_vert(wp);
                     if let Some(ref vn) = norm_data {
                         out.vert_normals.push(vn[i]);
+                    }
+                    if let Some(ref cw) = color_wind {
+                        out.wind_weights.push(cw[i]);
+                    } else if !out.wind_weights.is_empty() {
+                        out.wind_weights.push(0.0);
                     }
                     id
                 } else {
@@ -865,8 +922,11 @@ fn read_gltf_parsed(
                     let mut final_rough = roughness;
                     let mut alpha_cutoff = 0.0f32;
 
+                    let base_has_alpha = base_tex
+                        .and_then(|tid| out.textures.get(tid as usize))
+                        .is_some_and(|tex| tex.rgba.chunks_exact(4).any(|px| px[3] < 250));
                     let alpha_mode = mval.get("alphaMode").and_then(|v| v.as_str()).unwrap_or("OPAQUE");
-                    if alpha_mode == "MASK" {
+                    if alpha_mode == "MASK" && base_has_alpha {
                         alpha_cutoff = mval.get("alphaCutoff").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
                     } else if alpha_mode == "BLEND" {
                         if name_low.contains("glass") {
@@ -875,24 +935,33 @@ fn read_gltf_parsed(
                         } else if name_low.contains("flame") {
                             final_em = [1.0, 0.52, 0.14];
                             em_str = 14.0;
-                            alpha_cutoff = 0.25;
-                        } else if base_tex.is_some() {
-                            // Foliage cards (Poly Haven twigs/leaves often export alphaMode=BLEND)
+                            if base_has_alpha {
+                                alpha_cutoff = 0.25;
+                            }
+                        } else if base_has_alpha {
+                            // Foliage cards with real PNG alpha cutout (skip opaque JPG 3D geometry for 4x BVH speed!)
                             alpha_cutoff = 0.35;
                         }
                     }
 
-                    // Give foliage/fern/leaf/twig/shrub cards subtle natural backlit translucency!
+                    // Give foliage/fern/leaf/twig/grass/shrub cards rich natural backlit translucency!
                     let subsurface = if alpha_cutoff > 0.0
                         || name_low.contains("leaf")
                         || name_low.contains("leaves")
                         || name_low.contains("twig")
                         || name_low.contains("fern")
+                        || name_low.contains("grass")
                         || name_low.contains("shrub")
                     {
-                        0.42
+                        0.58
                     } else {
                         0.0
+                    };
+
+                    let shader = if name_low.contains("alpine_world") || name_low.contains("imax_alpine") {
+                        crate::mesh::SHADER_ALPINE
+                    } else {
+                        crate::mesh::SHADER_STANDARD
                     };
 
                     let slot = out.materials.len() as u16;
@@ -905,6 +974,7 @@ fn read_gltf_parsed(
                         emission_strength: em_str,
                         transmission,
                         subsurface,
+                        shader,
                         base_color_tex: base_tex,
                         normal_tex: norm_tex,
                         metallic_roughness_tex: mr_tex,

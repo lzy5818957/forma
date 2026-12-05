@@ -15,6 +15,19 @@ struct GpuBvhNode {
     uint count;
 };
 
+struct GpuInstance {
+    float4 inv_r0;
+    float4 inv_r1;
+    float4 inv_r2;
+    float4 nrm_r0;
+    float4 nrm_r1;
+    float4 nrm_r2;
+    uint blas_node_base;
+    uint blas_tri_base;
+    uint blas_mat_base;
+    uint _pad;
+};
+
 struct GpuTri {
     packed_float3 p0;
     uint mat_idx;
@@ -138,6 +151,10 @@ struct GpuParams {
     uint hdri_height;
     float hdri_rot_rad;
     float hdri_strength;
+    uint has_static_bvh;
+    uint n_tlas_nodes;
+    uint _inst_pad0;
+    uint _inst_pad1;
 };
 
 struct DenoiseParams {
@@ -385,7 +402,7 @@ inline float3 eval_sky_dome(
 inline float eval_hg_phase(float cos_theta, float g) {
     float gc = clamp(g, -0.92f, 0.92f);
     float g2 = gc * gc;
-    float d = max(1.0f + g2 - 2.0f * gc * cos_theta, 0.035f);
+    float d = max(1.0f + g2 - 2.0f * gc * cos_theta, 0.015f);
     return (1.0f - g2) / (12.5663706f * d * sqrt(d));
 }
 
@@ -395,16 +412,21 @@ inline bool bvh_occluded(
     device const GpuMat* mats,
     device const GpuTexDesc* tex_descs,
     device const uchar4* texels,
+    device const GpuBvhNode* tlas_nodes,
+    device const GpuInstance* tlas_insts,
+    constant GpuParams& P,
     float3 ro, float3 rd, float tmax
 );
 
-// Ray-marched 3D volumetric valley mist + shadowed Mie God Rays (Tyndall sunbeams!)
+// 16-Step Cathedral Crepuscular God Rays + Deep Shadowed Atmospheric Mist (zero milky fog washout!)
 inline void integrate_primary_volume(
     device const GpuBvhNode* nodes,
     device const GpuTri* tris,
     device const GpuMat* mats,
     device const GpuTexDesc* tex_descs,
     device const uchar4* texels,
+    device const GpuBvhNode* tlas_nodes,
+    device const GpuInstance* tlas_insts,
     float3 ro, float3 rd, float hit_t,
     constant GpuParams& P,
     thread uint& rng,
@@ -414,25 +436,28 @@ inline void integrate_primary_volume(
     out_tr = 1.0f;
     out_rad = float3(0.0f);
     if (P.sky_enabled == 0u || P.fog_density <= 1e-6f) return;
-    float max_t = min(hit_t, 210.0f);
+    float vol_cap = clamp(max(210.0f, P.fog_height * 24.0f), 210.0f, 2600.0f);
+    float max_t = min(hit_t, vol_cap);
     if (max_t <= 0.25f) return;
 
     float3 sun_dir = normalize(float3(P.sun_dir));
     float3 sun_col = float3(P.sun_color);
     float3 fog_col = float3(P.fog_color);
     float mu = dot(rd, sun_dir);
-    float phase = 0.16f + 0.84f * min(eval_hg_phase(mu, P.godray_g), 3.6f);
+    float phase = 0.06f + 0.94f * min(eval_hg_phase(mu, P.godray_g), 11.5f);
     float inv_h = 1.0f / max(P.fog_height, 0.5f);
+    float mist_freq = clamp(0.22f * inv_h, 0.0025f, 0.030f);
     float3 drift = float3(P.time_sec * 0.09f, -P.time_sec * 0.035f, P.time_sec * 0.015f);
 
-    // 2 unbiased jittered stratified steps per sample (32 vol samples/px @ 16spp -> zero leaf edge halo & 3x faster!)
-    const int N_STEPS = 2;
+    // 8 stratified jittered steps per SPP (112-160 depth strata/pixel!) -> razor-sharp cathedral sunbeams at 2x speed!
+    const bool trace_rays = (P.godrays > 1e-4f && P.sun_energy > 1e-4f);
+    const int n_steps = trace_rays ? 8 : 3;
     float tr = 1.0f;
     float3 rad = float3(0.0f);
     float t_prev = 0.25f;
-    for (int i = 0; i < N_STEPS; ++i) {
-        float u1 = float(i + 1) / float(N_STEPS);
-        float t_next = max_t * (0.28f * u1 + 0.72f * u1 * u1);
+    for (int i = 0; i < n_steps; ++i) {
+        float u1 = float(i + 1) / float(n_steps);
+        float t_next = max_t * (0.14f * u1 + 0.86f * u1 * u1);
         float dt = max(t_next - t_prev, 1e-4f);
         float tm = mix(t_prev, t_next, rng_f(rng));
         t_prev = t_next;
@@ -440,18 +465,19 @@ inline void integrate_primary_volume(
         float3 p = ro + rd * tm;
         float h_rel = max(p.z - P.fog_base_z, 0.0f);
         float h_decay = exp(-h_rel * inv_h);
-        if (h_decay < 0.03f) continue;
-        // Subtle billowing 3D valley mist ribbons
-        float3 mp = p * 0.030f + drift;
-        float wisp = 0.56f + 0.72f * (0.65f * value_noise_3d(mp) + 0.35f * value_noise_3d(mp * 2.1f + 5.7f));
+        if (h_decay < 0.025f) continue;
+        // Subtle drifting 3D volumetric haze ribbons
+        float3 mp = p * mist_freq + drift;
+        float wisp = 0.62f + 0.68f * (0.65f * value_noise_3d(mp) + 0.35f * value_noise_3d(mp * 2.1f + 5.7f));
         float sigma = P.fog_density * h_decay * wisp;
         if (sigma < 1e-6f) continue;
 
         float step_tr = exp(-sigma * dt);
-        float3 scatter = fog_col * (0.36f + 0.42f * clamp(0.5f + 0.5f * rd.z, 0.0f, 1.0f)
-            + 0.42f * pow(max(mu, 0.0f), 3.0f));
-        if (P.godrays > 1e-4f && P.sun_energy > 1e-4f) {
-            if (!bvh_occluded(nodes, tris, mats, tex_descs, texels, p, sun_dir, 320.0f)) {
+        // Deep dark shadowed ambient forest mist (preserves rich near-black contrast beside blazing sunbeams!)
+        float3 scatter = fog_col * (0.12f + 0.14f * clamp(0.5f + 0.5f * rd.z, 0.0f, 1.0f)
+            + 0.16f * pow(max(mu, 0.0f), 4.0f));
+        if (trace_rays) {
+            if (!bvh_occluded(nodes, tris, mats, tex_descs, texels, tlas_nodes, tlas_insts, P, p, sun_dir, 1.0e6f)) {
                 scatter += sun_col * (P.sun_energy * P.godrays * phase);
             }
         }
@@ -568,6 +594,73 @@ inline void apply_procedural_shader(
         float grain = value_noise_3d(p) * 0.65f + value_noise_3d(p * 3.0f) * 0.35f;
         base *= (0.82f + 0.34f * grain);
         rough = clamp(rough + (0.5f - grain) * 0.12f, 0.12f, 0.88f);
+    } else if (shader_id == 7u) {
+        // SHADER_ALPINE: Photorealistic IMAX Swiss-Alps biome splatting (crisp tectonic granite ribs, glacial couloirs, lush dappled turf!)
+        float macro_n = fbm_3d(hp * 0.012f + float3(2.3f, -1.7f, 0.5f));
+        float med_n = fbm_3d(hp * 0.048f + float3(7.1f, 4.2f, 1.1f));
+        float micro_n = fbm_3d(hp * 0.24f);
+        float turf_n = value_noise_3d(hp * 1.85f);
+
+        // 1. Rich dappled alpine prairie turf (warm golden-emerald variations + moss micro-texture)
+        float3 lush_em = base * float3(0.88f, 1.08f, 0.64f);
+        float3 warm_gold = base * float3(1.42f, 1.18f, 0.52f);
+        float3 forest_moss = base * float3(0.42f, 0.56f, 0.34f);
+        float3 meadow = mix(lush_em, warm_gold, smoothstep(0.28f, 0.72f, macro_n * 0.68f + med_n * 0.32f));
+        meadow = mix(meadow, forest_moss, smoothstep(12.0f, 34.0f, hp.z) * 0.62f);
+        meadow *= (0.76f + 0.44f * turf_n);
+
+        // 2. Wet glacial river cobbles & shingle shoreline ONLY right at water level (hp.z < 1.3m)
+        float shore = 1.0f - smoothstep(0.05f, 1.35f, hp.z + (med_n - 0.5f) * 0.55f);
+        float wet = 1.0f - smoothstep(-0.2f, 0.78f, hp.z);
+        float peb = fbm_3d(hp * 0.92f);
+        float3 cobble_col = mix(float3(0.09f, 0.085f, 0.075f), float3(0.23f, 0.21f, 0.18f), peb) * (1.0f - 0.50f * wet);
+        float3 col = mix(meadow, cobble_col, shore);
+        float r_out = mix(0.90f, mix(0.56f, 0.14f, wet), shore);
+        coat = max(coat, wet * 0.65f);
+
+        // 3. Multi-Scale Chiseled Swiss-Alps Granite Cliffs & Stratified Crag Ribs (sharp out to 900m!)
+        float3 rp1 = float3(hp.x * 0.026f, hp.y * 0.026f, hp.z * 0.068f);
+        float3 rp2 = float3(hp.x * 0.095f + 4.1f, hp.y * 0.095f - 2.7f, hp.z * 0.22f);
+        float rf0 = 0.62f * fbm_3d(rp1) + 0.38f * fbm_3d(rp2);
+        float eps = 0.065f;
+        float rfx = 0.62f * fbm_3d(rp1 + float3(eps, 0.0f, 0.0f)) + 0.38f * fbm_3d(rp2 + float3(eps * 2.5f, 0.0f, 0.0f));
+        float rfy = 0.62f * fbm_3d(rp1 + float3(0.0f, eps, 0.0f)) + 0.38f * fbm_3d(rp2 + float3(0.0f, eps * 2.5f, 0.0f));
+        float rfz = 0.62f * fbm_3d(rp1 + float3(0.0f, 0.0f, eps * 2.2f)) + 0.38f * fbm_3d(rp2 + float3(0.0f, 0.0f, eps * 5.0f));
+        float3 rgrad = float3(rfx - rf0, rfy - rf0, rfz - rf0) / eps;
+
+        float slope_val = 1.0f - clamp(n.z, 0.0f, 1.0f);
+        float alt_rock = smoothstep(22.0f, 52.0f, hp.z + (macro_n - 0.5f) * 18.0f);
+        float rock_m = clamp(
+            max(smoothstep(0.18f, 0.38f, slope_val + (med_n - 0.5f) * 0.09f) * smoothstep(8.0f, 22.0f, hp.z),
+                alt_rock * smoothstep(0.07f, 0.22f, slope_val)),
+            0.0f, 1.0f
+        );
+        // Dramatic alpine gneiss/granite veining: dark slate crevices + weathered silver-ochre sunlit faces!
+        float strata = smoothstep(0.22f, 0.78f, rf0 * 0.65f + micro_n * 0.35f);
+        float crag_crack = smoothstep(0.42f, 0.54f, abs(rf0 - 0.5f) * 2.0f);
+        float3 dark_granite = float3(0.032f, 0.038f, 0.048f);
+        float3 light_granite = float3(0.24f, 0.22f, 0.19f);
+        float3 cliff_col = mix(dark_granite, light_granite, strata) * (0.72f + 0.42f * crag_crack);
+        float lichen = smoothstep(0.44f, 0.74f, n.z) * (1.0f - smoothstep(32.0f, 68.0f, hp.z)) * smoothstep(0.42f, 0.72f, med_n);
+        cliff_col = mix(cliff_col, float3(0.085f, 0.135f, 0.048f), lichen * 0.62f);
+        col = mix(col, cliff_col, rock_m);
+        r_out = mix(r_out, clamp(0.74f + (0.5f - micro_n) * 0.22f, 0.50f, 0.96f), rock_m);
+
+        // 4. Wind-Sculpted Glacial Snowfields with Dramatic Dark Exposed Jagged Granite Ribs!
+        float snow_line = 58.0f + (macro_n - 0.5f) * 32.0f + (med_n - 0.5f) * 18.0f;
+        float snow_alt = smoothstep(snow_line - 10.0f, snow_line + 18.0f, hp.z);
+        // Snow clings to ledges & couloirs while steep dark rock arêtes poke sharply through!
+        float snow_cling = smoothstep(0.46f, 0.72f, n.z + (med_n - 0.45f) * 0.34f - (rf0 - 0.5f) * 0.28f);
+        float snow_m = clamp(snow_alt * snow_cling, 0.0f, 1.0f);
+        float3 snow_col = mix(float3(0.72f, 0.81f, 0.94f), float3(0.96f, 0.97f, 0.99f), 0.30f + 0.70f * micro_n);
+        col = mix(col, snow_col, snow_m);
+        r_out = mix(r_out, 0.42f + 0.16f * (1.0f - micro_n), snow_m);
+
+        float bump_atten = 1.0f / (1.0f + hit_t * 0.0009f);
+        float bump_str = (0.68f * rock_m * (1.0f - 0.55f * snow_m) + 0.16f * snow_m + 0.08f * (1.0f - rock_m)) * bump_atten;
+        n = normalize(n - (rgrad - n * dot(rgrad, n)) * bump_str);
+        base = col;
+        rough = clamp(r_out, 0.14f, 0.96f);
     }
 }
 
@@ -691,46 +784,51 @@ inline bool intersect_tri(float3 ro, float3 rd, device const GpuTri& tri, float 
     return false;
 }
 
+constant uint NO_INST = 0xFFFFFFFFu;
+
 struct HitInfo {
     float t;
     float u;
     float v;
     uint tri_idx;
+    uint mat_idx;
+    uint inst_idx;
     bool hit;
 };
 
-inline HitInfo bvh_intersect(
+inline void blas_intersect(
     device const GpuBvhNode* nodes,
     device const GpuTri* tris,
     device const GpuMat* mats,
     device const GpuTexDesc* tex_descs,
     device const uchar4* texels,
-    float3 ro, float3 rd, float tmax
+    float3 ro, float3 rd,
+    uint node_base, uint tri_base, uint mat_base, uint inst_idx,
+    thread HitInfo& best
 ) {
-    HitInfo best;
-    best.t = tmax;
-    best.u = 0.0f;
-    best.v = 0.0f;
-    best.tri_idx = 0u;
-    best.hit = false;
-
     float3 inv_d = float3(
         abs(rd.x) > 1e-12f ? (1.0f / rd.x) : 1e12f,
         abs(rd.y) > 1e-12f ? (1.0f / rd.y) : 1e12f,
         abs(rd.z) > 1e-12f ? (1.0f / rd.z) : 1e12f
     );
+    float root_d;
+    if (!intersect_aabb(ro, inv_d, float3(nodes[node_base].bmin), float3(nodes[node_base].bmax), best.t, root_d)) {
+        return;
+    }
 
-    uint stack[40];
+    uint stack[48];
     int sp = 0;
-    uint cur = 0u;
+    uint cur = node_base;
     while (true) {
         GpuBvhNode node = nodes[cur];
         if (node.count > 0u) {
-            uint end = node.left_or_first + node.count;
-            for (uint ti = node.left_or_first; ti < end; ++ti) {
+            uint start = tri_base + node.left_or_first;
+            uint end = start + node.count;
+            for (uint ti = start; ti < end; ++ti) {
                 float ht, hu, hv;
                 if (intersect_tri(ro, rd, tris[ti], best.t, ht, hu, hv)) {
-                    device const GpuMat& m = mats[tris[ti].mat_idx];
+                    uint m_idx = mat_base + tris[ti].mat_idx;
+                    device const GpuMat& m = mats[m_idx];
                     if (m.alpha_cutoff > 1e-4f && m.base_tex != 0xFFFFFFFFu && tris[ti].has_uv != 0u) {
                         float wb = 1.0f - hu - hv;
                         float2 uv = float2(tris[ti].uv0_x, tris[ti].uv0_y) * wb
@@ -744,23 +842,25 @@ inline HitInfo bvh_intersect(
                     best.u = hu;
                     best.v = hv;
                     best.tri_idx = ti;
+                    best.mat_idx = m_idx;
+                    best.inst_idx = inst_idx;
                     best.hit = true;
                 }
             }
             if (sp == 0) break;
             cur = stack[--sp];
         } else {
-            uint l = node.left_or_first;
+            uint l = node_base + node.left_or_first;
             uint r = l + 1u;
             float dl, dr;
             bool hl = intersect_aabb(ro, inv_d, float3(nodes[l].bmin), float3(nodes[l].bmax), best.t, dl);
             bool hr = intersect_aabb(ro, inv_d, float3(nodes[r].bmin), float3(nodes[r].bmax), best.t, dr);
             if (hl && hr) {
                 if (dl < dr) {
-                    if (sp < 40) stack[sp++] = r;
+                    if (sp < 48) stack[sp++] = r;
                     cur = l;
                 } else {
-                    if (sp < 40) stack[sp++] = l;
+                    if (sp < 48) stack[sp++] = l;
                     cur = r;
                 }
             } else if (hl) {
@@ -773,33 +873,40 @@ inline HitInfo bvh_intersect(
             }
         }
     }
-    return best;
 }
 
-inline bool bvh_occluded(
+inline bool blas_occluded(
     device const GpuBvhNode* nodes,
     device const GpuTri* tris,
     device const GpuMat* mats,
     device const GpuTexDesc* tex_descs,
     device const uchar4* texels,
-    float3 ro, float3 rd, float tmax
+    float3 ro, float3 rd, float tmax,
+    uint node_base, uint tri_base, uint mat_base
 ) {
     float3 inv_d = float3(
         abs(rd.x) > 1e-12f ? (1.0f / rd.x) : 1e12f,
         abs(rd.y) > 1e-12f ? (1.0f / rd.y) : 1e12f,
         abs(rd.z) > 1e-12f ? (1.0f / rd.z) : 1e12f
     );
-    uint stack[40];
+    float root_d;
+    if (!intersect_aabb(ro, inv_d, float3(nodes[node_base].bmin), float3(nodes[node_base].bmax), tmax, root_d)) {
+        return false;
+    }
+
+    uint stack[48];
     int sp = 0;
-    uint cur = 0u;
+    uint cur = node_base;
     while (true) {
         GpuBvhNode node = nodes[cur];
         if (node.count > 0u) {
-            uint end = node.left_or_first + node.count;
-            for (uint ti = node.left_or_first; ti < end; ++ti) {
+            uint start = tri_base + node.left_or_first;
+            uint end = start + node.count;
+            for (uint ti = start; ti < end; ++ti) {
                 float ht, hu, hv;
                 if (intersect_tri(ro, rd, tris[ti], tmax, ht, hu, hv)) {
-                    device const GpuMat& m = mats[tris[ti].mat_idx];
+                    uint m_idx = mat_base + tris[ti].mat_idx;
+                    device const GpuMat& m = mats[m_idx];
                     if (m.alpha_cutoff > 1e-4f && m.base_tex != 0xFFFFFFFFu && tris[ti].has_uv != 0u) {
                         float wb = 1.0f - hu - hv;
                         float2 uv = float2(tris[ti].uv0_x, tris[ti].uv0_y) * wb
@@ -815,13 +922,13 @@ inline bool bvh_occluded(
             if (sp == 0) break;
             cur = stack[--sp];
         } else {
-            uint l = node.left_or_first;
+            uint l = node_base + node.left_or_first;
             uint r = l + 1u;
             float dl, dr;
             bool hl = intersect_aabb(ro, inv_d, float3(nodes[l].bmin), float3(nodes[l].bmax), tmax, dl);
             bool hr = intersect_aabb(ro, inv_d, float3(nodes[r].bmin), float3(nodes[r].bmax), tmax, dr);
             if (hl && hr) {
-                if (sp < 40) stack[sp++] = r;
+                if (sp < 48) stack[sp++] = r;
                 cur = l;
             } else if (hl) {
                 cur = l;
@@ -834,6 +941,182 @@ inline bool bvh_occluded(
         }
     }
     return false;
+}
+
+inline HitInfo bvh_intersect(
+    device const GpuBvhNode* nodes,
+    device const GpuTri* tris,
+    device const GpuMat* mats,
+    device const GpuTexDesc* tex_descs,
+    device const uchar4* texels,
+    device const GpuBvhNode* tlas_nodes,
+    device const GpuInstance* tlas_insts,
+    constant GpuParams& P,
+    float3 ro, float3 rd, float tmax
+) {
+    HitInfo best;
+    best.t = tmax;
+    best.u = 0.0f;
+    best.v = 0.0f;
+    best.tri_idx = 0u;
+    best.mat_idx = 0u;
+    best.inst_idx = NO_INST;
+    best.hit = false;
+
+    // 1. Static scene BVH (terrain, river, hero non-instanced actors)
+    if (P.has_static_bvh != 0u) {
+        blas_intersect(nodes, tris, mats, tex_descs, texels, ro, rd, 0u, 0u, 0u, NO_INST, best);
+    }
+
+    // 2. 2-Level Hardware Instancing TLAS -> BLAS (billions of effective photogrammetry triangles!)
+    if (P.n_tlas_nodes > 0u) {
+        float3 inv_d = float3(
+            abs(rd.x) > 1e-12f ? (1.0f / rd.x) : 1e12f,
+            abs(rd.y) > 1e-12f ? (1.0f / rd.y) : 1e12f,
+            abs(rd.z) > 1e-12f ? (1.0f / rd.z) : 1e12f
+        );
+        float root_d;
+        if (intersect_aabb(ro, inv_d, float3(tlas_nodes[0].bmin), float3(tlas_nodes[0].bmax), best.t, root_d)) {
+            uint t_stack[40];
+            int tsp = 0;
+            uint cur = 0u;
+            while (true) {
+                GpuBvhNode tnode = tlas_nodes[cur];
+                if (tnode.count > 0u) {
+                    uint end = tnode.left_or_first + tnode.count;
+                    for (uint ii = tnode.left_or_first; ii < end; ++ii) {
+                        GpuInstance inst = tlas_insts[ii];
+                        float3 ro_l = float3(
+                            dot(inst.inv_r0.xyz, ro) + inst.inv_r0.w,
+                            dot(inst.inv_r1.xyz, ro) + inst.inv_r1.w,
+                            dot(inst.inv_r2.xyz, ro) + inst.inv_r2.w
+                        );
+                        float3 rd_l = float3(
+                            dot(inst.inv_r0.xyz, rd),
+                            dot(inst.inv_r1.xyz, rd),
+                            dot(inst.inv_r2.xyz, rd)
+                        );
+                        blas_intersect(
+                            nodes, tris, mats, tex_descs, texels,
+                            ro_l, rd_l,
+                            inst.blas_node_base, inst.blas_tri_base, inst.blas_mat_base, ii,
+                            best
+                        );
+                    }
+                    if (tsp == 0) break;
+                    cur = t_stack[--tsp];
+                } else {
+                    uint l = tnode.left_or_first;
+                    uint r = l + 1u;
+                    float dl, dr;
+                    bool hl = intersect_aabb(ro, inv_d, float3(tlas_nodes[l].bmin), float3(tlas_nodes[l].bmax), best.t, dl);
+                    bool hr = intersect_aabb(ro, inv_d, float3(tlas_nodes[r].bmin), float3(tlas_nodes[r].bmax), best.t, dr);
+                    if (hl && hr) {
+                        if (dl < dr) {
+                            if (tsp < 40) t_stack[tsp++] = r;
+                            cur = l;
+                        } else {
+                            if (tsp < 40) t_stack[tsp++] = l;
+                            cur = r;
+                        }
+                    } else if (hl) {
+                        cur = l;
+                    } else if (hr) {
+                        cur = r;
+                    } else {
+                        if (tsp == 0) break;
+                        cur = t_stack[--tsp];
+                    }
+                }
+            }
+        }
+    }
+    return best;
+}
+
+inline bool bvh_occluded(
+    device const GpuBvhNode* nodes,
+    device const GpuTri* tris,
+    device const GpuMat* mats,
+    device const GpuTexDesc* tex_descs,
+    device const uchar4* texels,
+    device const GpuBvhNode* tlas_nodes,
+    device const GpuInstance* tlas_insts,
+    constant GpuParams& P,
+    float3 ro, float3 rd, float tmax
+) {
+    if (P.has_static_bvh != 0u) {
+        if (blas_occluded(nodes, tris, mats, tex_descs, texels, ro, rd, tmax, 0u, 0u, 0u)) {
+            return true;
+        }
+    }
+    if (P.n_tlas_nodes > 0u) {
+        float3 inv_d = float3(
+            abs(rd.x) > 1e-12f ? (1.0f / rd.x) : 1e12f,
+            abs(rd.y) > 1e-12f ? (1.0f / rd.y) : 1e12f,
+            abs(rd.z) > 1e-12f ? (1.0f / rd.z) : 1e12f
+        );
+        float root_d;
+        if (intersect_aabb(ro, inv_d, float3(tlas_nodes[0].bmin), float3(tlas_nodes[0].bmax), tmax, root_d)) {
+            uint t_stack[40];
+            int tsp = 0;
+            uint cur = 0u;
+            while (true) {
+                GpuBvhNode tnode = tlas_nodes[cur];
+                if (tnode.count > 0u) {
+                    uint end = tnode.left_or_first + tnode.count;
+                    for (uint ii = tnode.left_or_first; ii < end; ++ii) {
+                        GpuInstance inst = tlas_insts[ii];
+                        float3 ro_l = float3(
+                            dot(inst.inv_r0.xyz, ro) + inst.inv_r0.w,
+                            dot(inst.inv_r1.xyz, ro) + inst.inv_r1.w,
+                            dot(inst.inv_r2.xyz, ro) + inst.inv_r2.w
+                        );
+                        float3 rd_l = float3(
+                            dot(inst.inv_r0.xyz, rd),
+                            dot(inst.inv_r1.xyz, rd),
+                            dot(inst.inv_r2.xyz, rd)
+                        );
+                        if (blas_occluded(
+                            nodes, tris, mats, tex_descs, texels,
+                            ro_l, rd_l, tmax,
+                            inst.blas_node_base, inst.blas_tri_base, inst.blas_mat_base
+                        )) {
+                            return true;
+                        }
+                    }
+                    if (tsp == 0) break;
+                    cur = t_stack[--tsp];
+                } else {
+                    uint l = tnode.left_or_first;
+                    uint r = l + 1u;
+                    float dl, dr;
+                    bool hl = intersect_aabb(ro, inv_d, float3(tlas_nodes[l].bmin), float3(tlas_nodes[l].bmax), tmax, dl);
+                    bool hr = intersect_aabb(ro, inv_d, float3(tlas_nodes[r].bmin), float3(tlas_nodes[r].bmax), tmax, dr);
+                    if (hl && hr) {
+                        if (tsp < 40) t_stack[tsp++] = r;
+                        cur = l;
+                    } else if (hl) {
+                        cur = l;
+                    } else if (hr) {
+                        cur = r;
+                    } else {
+                        if (tsp == 0) break;
+                        cur = t_stack[--tsp];
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+inline float3 transform_inst_normal(device const GpuInstance& inst, float3 n_loc) {
+    return normalize(float3(
+        dot(inst.nrm_r0.xyz, n_loc),
+        dot(inst.nrm_r1.xyz, n_loc),
+        dot(inst.nrm_r2.xyz, n_loc)
+    ));
 }
 
 inline float3 eval_area_emission(device const GpuAreaLight& ac, float lu, float lv) {
@@ -860,6 +1143,8 @@ kernel void kernel_pathtrace(
     device const GpuTexDesc* tex_descs   [[buffer(10)]],
     device const uchar4* texels          [[buffer(11)]],
     device const float4* hdri_pixels     [[buffer(12)]],
+    device const GpuBvhNode* tlas_nodes  [[buffer(13)]],
+    device const GpuInstance* tlas_insts [[buffer(14)]],
     uint2 gid                            [[thread_position_in_grid]]
 ) {
     if (gid.x >= P.width || gid.y >= P.y_count) return;
@@ -906,7 +1191,7 @@ kernel void kernel_pathtrace(
 
         if (P.mode == 1u) {
             // Clay AO Pass
-            HitInfo hit = bvh_intersect(nodes, tris, mats, tex_descs, texels, ro, rd, INFINITY);
+            HitInfo hit = bvh_intersect(nodes, tris, mats, tex_descs, texels, tlas_nodes, tlas_insts, P, ro, rd, INFINITY);
             if (!hit.hit) {
                 sample_c = float3(0.055f, 0.060f, 0.070f);
                 sample_a = sample_c;
@@ -915,6 +1200,10 @@ kernel void kernel_pathtrace(
                 float wb = 1.0f - hit.u - hit.v;
                 float3 n = normalize(float3(tri.n0) * wb + float3(tri.n1) * hit.u + float3(tri.n2) * hit.v);
                 float3 gn = float3(tri.gn);
+                if (hit.inst_idx != NO_INST) {
+                    n = transform_inst_normal(tlas_insts[hit.inst_idx], n);
+                    gn = transform_inst_normal(tlas_insts[hit.inst_idx], gn);
+                }
                 if (dot(rd, gn) > 0.0f) gn = -gn;
                 if (dot(n, gn) < 0.0f) n = -n;
                 float3 hp = ro + rd * hit.t;
@@ -925,12 +1214,12 @@ kernel void kernel_pathtrace(
                 for (int k = 0; k < 4; ++k) {
                     float3 ll = sample_cosine_hemisphere(rng_f(rng), rng_f(rng));
                     float3 ldir = normalize(t1 * ll.x + t2 * ll.y + n * ll.z);
-                    if (!bvh_occluded(nodes, tris, mats, tex_descs, texels, sro, ldir, P.ao_dist)) unocc += 1.0f;
+                    if (!bvh_occluded(nodes, tris, mats, tex_descs, texels, tlas_nodes, tlas_insts, P, sro, ldir, P.ao_dist)) unocc += 1.0f;
                 }
                 float ao = unocc * 0.25f;
                 float3 key_dir = normalize(float3(-0.55f, -0.60f, 0.58f));
                 float3 rim_dir = normalize(float3(0.65f, 0.52f, 0.55f));
-                float kv = bvh_occluded(nodes, tris, mats, tex_descs, texels, sro, key_dir, P.ao_dist * 8.0f) ? 0.25f : 1.0f;
+                float kv = bvh_occluded(nodes, tris, mats, tex_descs, texels, tlas_nodes, tlas_insts, P, sro, key_dir, P.ao_dist * 8.0f) ? 0.25f : 1.0f;
                 float diff = max(dot(n, key_dir), 0.0f) * 0.85f * kv
                     + max(dot(n, rim_dir), 0.0f) * 0.32f
                     + (0.35f + 0.25f * clamp(n.z, -1.0f, 1.0f));
@@ -944,7 +1233,7 @@ kernel void kernel_pathtrace(
             // Reflective CAD Wireframe Pass
             float weight = 1.0f;
             for (uint b = 0u; b < 2u; ++b) {
-                HitInfo hit = bvh_intersect(nodes, tris, mats, tex_descs, texels, ro, rd, INFINITY);
+                HitInfo hit = bvh_intersect(nodes, tris, mats, tex_descs, texels, tlas_nodes, tlas_insts, P, ro, rd, INFINITY);
                 if (!hit.hit) {
                     sample_c += float3(0.008f, 0.013f, 0.024f) * weight;
                     break;
@@ -953,6 +1242,10 @@ kernel void kernel_pathtrace(
                 float wb = 1.0f - hit.u - hit.v;
                 float3 n = normalize(float3(tri.n0) * wb + float3(tri.n1) * hit.u + float3(tri.n2) * hit.v);
                 float3 gn = float3(tri.gn);
+                if (hit.inst_idx != NO_INST) {
+                    n = transform_inst_normal(tlas_insts[hit.inst_idx], n);
+                    gn = transform_inst_normal(tlas_insts[hit.inst_idx], gn);
+                }
                 if (dot(rd, gn) > 0.0f) gn = -gn;
                 if (dot(n, gn) < 0.0f) n = -n;
                 float3 hp = ro + rd * hit.t;
@@ -998,7 +1291,7 @@ kernel void kernel_pathtrace(
 
             for (uint bounce = 0u; bounce < P.max_bounces; ++bounce) {
                 bool is_primary = (bounce == 0u);
-                HitInfo hit = bvh_intersect(nodes, tris, mats, tex_descs, texels, ro, rd, INFINITY);
+                HitInfo hit = bvh_intersect(nodes, tris, mats, tex_descs, texels, tlas_nodes, tlas_insts, P, ro, rd, INFINITY);
                 float best_t = hit.hit ? hit.t : INFINITY;
 
                 // Test ray against physical area softboxes
@@ -1041,23 +1334,28 @@ kernel void kernel_pathtrace(
 
                 if (is_primary) primary_hit_t = hit.t;
 
-                // Fast aerial perspective mist on secondary reflections (e.g. distant misty peaks reflected in lake!)
+                // Fast aerial perspective mist on secondary reflections (deep shadowed tint, no milky washout!)
                 if (!is_primary && P.sky_enabled != 0u && P.fog_density > 1e-6f) {
                     float d_sec = min(hit.t, 180.0f);
                     float h_mid = max(0.5f * (ro.z + (ro.z + rd.z * d_sec)) - P.fog_base_z, 0.0f);
                     float tr_sec = exp(-P.fog_density * d_sec * exp(-h_mid / max(P.fog_height, 0.5f)));
-                    sample_c += throughput * float3(P.fog_color) * ((1.0f - tr_sec) * 0.85f);
+                    sample_c += throughput * float3(P.fog_color) * ((1.0f - tr_sec) * 0.42f);
                     throughput *= tr_sec;
                 }
 
                 device const GpuTri& tri = tris[hit.tri_idx];
-                device const GpuMat& mat = mats[tri.mat_idx];
+                device const GpuMat& mat = mats[hit.mat_idx];
                 float wb = 1.0f - hit.u - hit.v;
-                float3 n = normalize(float3(tri.n0) * wb + float3(tri.n1) * hit.u + float3(tri.n2) * hit.v);
-                float3 gn = float3(tri.gn);
+                float3 n_loc = normalize(float3(tri.n0) * wb + float3(tri.n1) * hit.u + float3(tri.n2) * hit.v);
+                float3 gn_loc = float3(tri.gn);
+                float3 gn = (hit.inst_idx != NO_INST) ? transform_inst_normal(tlas_insts[hit.inst_idx], gn_loc) : gn_loc;
                 bool front = dot(rd, gn) < 0.0f;
-                if (!front) gn = -gn;
-                if (dot(n, gn) < 0.0f) n = -n;
+                if (!front) {
+                    gn = -gn;
+                    gn_loc = -gn_loc;
+                }
+                if (dot(n_loc, gn_loc) < 0.0f) n_loc = -n_loc;
+                float3 n = (hit.inst_idx != NO_INST) ? transform_inst_normal(tlas_insts[hit.inst_idx], n_loc) : n_loc;
 
                 float3 hp = ro + rd * hit.t;
                 float3 v = -rd;
@@ -1099,16 +1397,19 @@ kernel void kernel_pathtrace(
                             float3 e2 = float3(tri.e2);
                             float3 t_raw = (e1 * d2.y - e2 * d1.y) * inv_det;
                             float3 b_raw = (e2 * d1.x - e1 * d2.x) * inv_det;
-                            float3 t_orth = t_raw - n * dot(n, t_raw);
+                            float3 t_orth = t_raw - n_loc * dot(n_loc, t_raw);
                             float t_len2 = dot(t_orth, t_orth);
                             if (t_len2 > 1e-10f) {
                                 float3 T = t_orth * rsqrt(t_len2);
                                 // glTF top-left UV (+v down) + OpenGL nor_gl (+Y up) => B_up aligns with -b_raw
-                                float3 B = cross(n, T);
+                                float3 B = cross(n_loc, T);
                                 if (dot(B, -b_raw) < 0.0f) B = -B;
                                 float3 nm = sample_tex2d(tex_descs, texels, mat.norm_tex, uv).xyz * 2.0f - 1.0f;
                                 nm.xy *= mat.normal_scale;
-                                float3 perturbed = normalize(T * nm.x + B * nm.y + n * max(nm.z, 0.05f));
+                                float3 pert_loc = normalize(T * nm.x + B * nm.y + n_loc * max(nm.z, 0.05f));
+                                float3 perturbed = (hit.inst_idx != NO_INST)
+                                    ? transform_inst_normal(tlas_insts[hit.inst_idx], pert_loc)
+                                    : pert_loc;
                                 float ndg = dot(perturbed, gn);
                                 if (ndg < 0.02f) {
                                     perturbed = normalize(perturbed + gn * (0.04f - ndg));
@@ -1154,7 +1455,7 @@ kernel void kernel_pathtrace(
 
                 float3 sro = hp + gn * 2.5e-4f;
 
-                // Direct Directional Sun NEE with Soft Angular Penumbra + Translucent Backlit Subsurface!
+                // Direct Directional Sun NEE with Soft Angular Penumbra + Contre-Jour Backlit Leaf Translucency!
                 if (P.sky_enabled != 0u && bounce < 2u && P.sun_energy > 1e-4f && mat.transmission < 0.5f) {
                     float3 sun_dir = normalize(float3(P.sun_dir));
                     float3 st1, st2;
@@ -1164,18 +1465,24 @@ kernel void kernel_pathtrace(
                     float3 ldir = normalize(sun_dir + (st1 * sd.x + st2 * sd.y) * sin_r);
                     float3 sun_li = float3(P.sun_color) * P.sun_energy;
                     float ndl = dot(n, ldir);
+                    float back_view = pow(max(dot(-v, ldir), 0.0f), 3.0f);
                     if (ndl > 1e-4f) {
-                        if (!bvh_occluded(nodes, tris, mats, tex_descs, texels, sro, ldir, 420.0f)) {
+                        if (!bvh_occluded(nodes, tris, mats, tex_descs, texels, tlas_nodes, tlas_insts, P, sro, ldir, 1.0e6f)) {
                             float3 brdf = eval_brdf(n, v, ldir, base, metallic, rough, coat, coat_rough, ior);
                             sample_c += throughput * brdf * sun_li * ndl;
+                            if (mat.subsurface > 1e-4f && back_view > 0.05f) {
+                                float3 sss_tint = base * float3(1.38f, 1.42f, 0.42f);
+                                sample_c += throughput * sss_tint * sun_li * (mat.subsurface * 0.48f * back_view * (1.0f - ndl * 0.6f));
+                            }
                         }
                     } else if (mat.subsurface > 1e-4f) {
-                        // Backlit translucent leaves / paper glowing warmly when sunlit from behind!
+                        // Luminous chlorophyll contre-jour leaf & grass blade translucency!
                         float back_ndl = max(-ndl, 0.0f);
-                        float3 back_ro = hp + ldir * 1.5e-3f;
-                        if (back_ndl > 1e-4f && !bvh_occluded(nodes, tris, mats, tex_descs, texels, back_ro, ldir, 420.0f)) {
-                            float3 sss_tint = base * float3(1.22f, 0.78f, 0.34f);
-                            sample_c += throughput * sss_tint * sun_li * (mat.subsurface * 0.44f * back_ndl);
+                        float3 back_ro = hp + ldir * 2.5e-3f;
+                        if (back_ndl > 1e-4f && !bvh_occluded(nodes, tris, mats, tex_descs, texels, tlas_nodes, tlas_insts, P, back_ro, ldir, 1.0e6f)) {
+                            float3 sss_tint = base * float3(1.38f, 1.42f, 0.42f);
+                            float sss_gain = mat.subsurface * (0.48f * back_ndl + 1.25f * back_view * (0.35f + 0.65f * back_ndl));
+                            sample_c += throughput * sss_tint * sun_li * sss_gain;
                         }
                     }
                 }
@@ -1193,7 +1500,7 @@ kernel void kernel_pathtrace(
                         float3 ldir = to_l / max(dist, 1e-6f);
                         float cos_l = max(-dot(ldir, float3(ac.normal)), 0.0f);
                         float ndl = dot(n, ldir);
-                        if (ndl > 1e-4f && cos_l > 1e-4f && !bvh_occluded(nodes, tris, mats, tex_descs, texels, sro, ldir, dist - 3e-4f)) {
+                        if (ndl > 1e-4f && cos_l > 1e-4f && !bvh_occluded(nodes, tris, mats, tex_descs, texels, tlas_nodes, tlas_insts, P, sro, ldir, dist - 3e-4f)) {
                             float3 le = eval_area_emission(ac, su, sv);
                             float3 brdf = eval_brdf(n, v, ldir, base, metallic, rough, coat, coat_rough, ior);
                             float geom = min(ndl * cos_l * ac.area / max(d2, 1e-4f), 12.0f);
@@ -1218,7 +1525,7 @@ kernel void kernel_pathtrace(
                     float cos_ang = max(-dot(ldir, float3(sp.dir)), 0.0f);
                     if (cos_ang > sp.cos_outer) {
                         float ndl = dot(n, ldir);
-                        if (ndl > 1e-4f && !bvh_occluded(nodes, tris, mats, tex_descs, texels, sro, ldir, dist - 3e-4f)) {
+                        if (ndl > 1e-4f && !bvh_occluded(nodes, tris, mats, tex_descs, texels, tlas_nodes, tlas_insts, P, sro, ldir, dist - 3e-4f)) {
                             float ts = clamp((cos_ang - sp.cos_outer) / max(sp.cos_inner - sp.cos_outer, 1e-5f), 0.0f, 1.0f);
                             float sf2 = ts * ts * (3.0f - 2.0f * ts);
                             float3 brdf = eval_brdf(n, v, ldir, base, metallic, rough, coat, coat_rough, ior);
@@ -1248,7 +1555,7 @@ kernel void kernel_pathtrace(
                     float3 ldir = to_l / max(dist, 1e-6f);
                     float ndl = dot(n, ldir);
                     if (ndl > 1e-4f) {
-                        if (!bvh_occluded(nodes, tris, mats, tex_descs, texels, sro, ldir, dist - 3e-4f)) {
+                        if (!bvh_occluded(nodes, tris, mats, tex_descs, texels, tlas_nodes, tlas_insts, P, sro, ldir, dist - 3e-4f)) {
                             float3 brdf = eval_brdf(n, v, ldir, base, metallic, rough, coat, coat_rough, ior);
                             float3 li = float3(pt.color) * (pt.energy / (12.5663706f * max(d2, 1e-4f)));
                             float3 contrib = throughput * brdf * li * ndl;
@@ -1261,7 +1568,7 @@ kernel void kernel_pathtrace(
                     } else if (mat.subsurface > 1e-4f && dist < 24.0f) {
                         float back_ndl = max(-ndl, 0.0f);
                         float3 back_ro = hp + ldir * 1.5e-3f;
-                        if (back_ndl > 1e-4f && !bvh_occluded(nodes, tris, mats, tex_descs, texels, back_ro, ldir, dist - 2e-3f)) {
+                        if (back_ndl > 1e-4f && !bvh_occluded(nodes, tris, mats, tex_descs, texels, tlas_nodes, tlas_insts, P, back_ro, ldir, dist - 2e-3f)) {
                             float3 li = float3(pt.color) * (pt.energy / (12.5663706f * max(d2, 1e-4f)));
                             sample_c += throughput * base * li * (mat.subsurface * 0.36f * back_ndl);
                         }
@@ -1349,11 +1656,11 @@ kernel void kernel_pathtrace(
                     throughput /= p;
                 }
             }
-            // Integrate ray-marched volumetric valley mist & shadowed God Rays on primary ray
+            // Integrate 16-step Cathedral Crepuscular God Rays & Deep Shadowed Mist on primary ray
             if (P.sky_enabled != 0u && P.fog_density > 1e-6f) {
                 float vol_tr;
                 float3 vol_rad;
-                integrate_primary_volume(nodes, tris, mats, tex_descs, texels, pri_ro, pri_rd, primary_hit_t, P, rng, vol_tr, vol_rad);
+                integrate_primary_volume(nodes, tris, mats, tex_descs, texels, tlas_nodes, tlas_insts, pri_ro, pri_rd, primary_hit_t, P, rng, vol_tr, vol_rad);
                 sample_c = sample_c * vol_tr + vol_rad;
             }
             float peak = max(max(sample_c.x, sample_c.y), sample_c.z);

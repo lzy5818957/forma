@@ -1,0 +1,729 @@
+# =============================================================================
+# CHRONO-01 · SKELETON FLYING TOURBILLON — 60-Second Haute Horlogerie Film
+# 35+ precision parametric mechanical parts, 7 mathematically meshing involute
+# gears, revolving 6-o'clock flying tourbillon cage, 3 Hz oscillating balance
+# wheel, pigeon-blood ruby crystal bearings, heat-blued screws, 18K rose-gold
+# octagonal bezel, 10-layer zero-gravity exploded assembly, Clay->Wire->PBR
+# laser breakdown, full-res Kawase starlight glare, AgX & 60s 48kHz soundtrack
+# — 100% rendered locally by our 1.8 MB pure-Rust Apple Metal GPU engine!
+# =============================================================================
+
+# Global time `time` runs 0.0 .. 60.0 seconds (1800 frames @ 30 fps)
+# Act boundaries (seconds):
+#   Act 1:  0.0 ..  9.0s  — Breakdown Reveal (0..4.5s Clay->Wire->PBR) + Hero Orbit
+#   Act 2:  9.0 .. 21.0s  — 10-Layer Zero-G Exploded Horology & Mechanical Assembly
+#   Act 3: 21.0 .. 33.0s  — 90mm Shallow-DOF Macro Tourbillon & Meshing Gear Train
+#   Act 4: 33.0 .. 43.0s  — Low-Angle Octagonal Case & Spinning Fluted Crown Sweep
+#   Act 5: 43.0 .. 51.5s  — High-Altitude Zenith Crane Panorama
+#   Act 6: 51.5 .. 60.0s  — Geneva Luxury End Card ("CHRONO - 01")
+
+u1 = clamp(time / 9.0, 0.0, 1.0)
+e1 = smoothstep(0.0, 1.0, u1)
+
+u2 = clamp((time - 9.0) / 12.0, 0.0, 1.0)
+e2 = smoothstep(0.0, 1.0, u2)
+
+u3 = clamp((time - 21.0) / 12.0, 0.0, 1.0)
+e3 = smoothstep(0.0, 1.0, u3)
+
+u4 = clamp((time - 33.0) / 10.0, 0.0, 1.0)
+e4 = smoothstep(0.0, 1.0, u4)
+
+u5 = clamp((time - 43.0) / 8.5, 0.0, 1.0)
+e5 = smoothstep(0.0, 1.0, u5)
+
+u6 = clamp((time - 51.5) / 8.5, 0.0, 1.0)
+e6 = smoothstep(0.0, 1.0, u6)
+
+is_a2 = step(9.0, time) * (1.0 - step(21.0, time))
+is_a3 = step(21.0, time) * (1.0 - step(33.0, time))
+is_a4 = step(33.0, time) * (1.0 - step(43.0, time))
+is_a5 = step(43.0, time) * (1.0 - step(51.5, time))
+is_a6 = step(51.5, time)
+
+# Exploded-view levitation curve in Act 2: rises 9..13s, holds 13..17.5s, snaps back 17.5..20.5s!
+exp_up = smoothstep(9.3, 13.0, time)
+exp_dn = 1.0 - smoothstep(17.4, 20.4, time)
+ex = exp_up * exp_dn
+
+# Watch base Z elevation (floating proudly on its obsidian display cradle)
+z_base = 0.145
+
+# =============================================================================
+# MATHEMATICALLY EXACT INVOLUTE GEAR KINEMATICS (module m = 0.0036)
+# Every pair satisfies center_dist = m * (z_a + z_b) / 2 and w_b = -w_a * (z_a / z_b)!
+# =============================================================================
+w_base = 22.0
+ang_g1 = w_base * time
+ang_g2 = -w_base * (38.0 / 28.0) * time + 6.428
+ang_g3 = w_base * (38.0 / 22.0) * time
+ang_g4 = -w_base * (38.0 / 26.0) * time + 6.923
+ang_g5 = -w_base * (38.0 / 18.0) * time + 10.0
+ang_g6 = w_base * (38.0 / 20.0) * time + 9.0
+ang_gt = w_base * (38.0 / 32.0) * time + 5.625
+
+# Flying tourbillon cage (1 full 360° revolution every 6 seconds) & 3 Hz oscillating balance wheel!
+ang_cage = 60.0 * time
+ang_bal  = ang_cage + 44.0 * sin(time * 18.849556)
+ang_crown = 95.0 * time
+
+# Sweeping watch hands (cinematic horology showcase pace)
+ang_sec = -18.0 * time
+ang_min = -42.0 - 1.5 * time
+ang_hr  = 54.0 - 0.125 * time
+
+# Gear XY centers
+g1_x = -0.08400
+g1_y =  0.08400
+g3_x =  0.07372
+g3_y =  0.05162
+g4_x =  0.11428
+g4_y = -0.02467
+g5_x =  0.14327
+g5_y =  0.07026
+g6_x = -0.07327
+g6_y = -0.04579
+gt_x =  0.0
+gt_y = -0.10800
+
+# =============================================================================
+# LAYER 0 — BLACK OBSIDIAN MUSEUM PEDESTAL & DISPLAY CRADLE (STATIONARY)
+# =============================================================================
+obsidian_plinth = cyl(0.56, 0.046, segs=128, at=(0, 0, -0.023))
+  | bevel(top_rim, 0.0045, segs=3)
+  | mat("obsidian", color=(0.003, 0.0035, 0.005), metallic=0.04, roughness=0.032, coat=0.78, coat_roughness=0.020, ior=1.52, micro_roughness=0.022)
+
+obsidian_base = cyl(0.72, 0.036, segs=128, at=(0, 0, -0.064))
+  | bevel(top_rim, 0.0045, segs=3)
+  | mat("obsidian", color=(0.003, 0.0035, 0.005), metallic=0.04, roughness=0.038, coat=0.75, coat_roughness=0.022, ior=1.52, micro_roughness=0.024)
+
+# Sleek central brushed-anthracite exhibition display column cradling the watch
+cradle_pillar = hollow_cyl(r_out=0.148, r_in=0.124, h=0.085, segs=64, at=(0, 0, 0.0425))
+  | mat("cradle_dark", color=(0.018, 0.020, 0.026), metallic=0.45, roughness=0.16, coat=0.45, coat_roughness=0.04)
+
+cradle_accent_ring = torus(R=0.149, r=0.0032, segs=64, at=(0, 0, 0.084))
+  | mat("rose_gold", color=(0.98, 0.72, 0.54), metallic=1.0, roughness=0.045, coat=0.35, coat_roughness=0.012, ior=2.5)
+
+# =============================================================================
+# LAYER 1 — EXHIBITION CASEBACK RING & SAPPHIRE BACK RIM
+# =============================================================================
+z1 = z_base - 0.034 - 0.070 * ex
+
+caseback_ring = hollow_cyl(r_out=0.228, r_in=0.188, h=0.014, segs=64, at=(0, 0, z1))
+  | mat("brushed_ti", color=(0.76, 0.79, 0.84), metallic=1.0, roughness=0.14, coat=0.20, coat_roughness=0.03)
+
+caseback_screws = cyl(0.0055, 0.015, segs=6, at=(0, 0, z1))
+  | pattern_radial(8, r=0.208, axis="z", union=false)
+  | rot(0, 0, 22.5)
+  | mat("blued_steel", color=(0.10, 0.34, 0.94), metallic=1.0, roughness=0.04, coat=0.40, coat_roughness=0.01)
+
+# =============================================================================
+# LAYER 2 — OCTAGONAL BRUSHED GRADE-5 TITANIUM MAIN CASE, LUGS & FLUTED CROWN
+# =============================================================================
+z2 = z_base - 0.008 - 0.032 * ex
+
+# Octagonal Royal-Oak-inspired outer case wall with circular movement cavity
+R_case = 0.258
+c_oct = 0.92388
+s_oct = 0.38268
+main_case = extrude2d(
+    points=[
+      (R_case * c_oct, R_case * s_oct),
+      (R_case * s_oct, R_case * c_oct),
+      (-R_case * s_oct, R_case * c_oct),
+      (-R_case * c_oct, R_case * s_oct),
+      (-R_case * c_oct, -R_case * s_oct),
+      (-R_case * s_oct, -R_case * c_oct),
+      (R_case * s_oct, -R_case * c_oct),
+      (R_case * c_oct, -R_case * s_oct)
+    ],
+    holes=[
+      [(0.204 * cos(i * pi / 16.0), 0.204 * sin(i * pi / 16.0)) for i in range(32)]
+    ],
+    z0=z2 - 0.022,
+    z1=z2 + 0.022
+  )
+  | smooth(28)
+  | mat("brushed_ti", color=(0.82, 0.85, 0.90), metallic=1.0, roughness=0.11, coat=0.28, coat_roughness=0.02, micro_roughness=0.025)
+
+# Mirror-polished platinum chamfered mid-case accent collar
+case_mid_trim = hollow_cyl(r_out=0.214, r_in=0.203, h=0.046, segs=64, at=(0, 0, z2))
+  | mat("mirror_platinum", color=(0.95, 0.97, 0.995), metallic=1.0, roughness=0.022, coat=0.38, coat_roughness=0.01, ior=2.5)
+
+# 4 Architectural Tapered Titanium Lugs (12 o'clock & 6 o'clock pairs)
+lug_tr = extrude2d(points=[(0.088, 0.220), (0.145, 0.215), (0.130, 0.335), (0.095, 0.335)], z0=z2 - 0.020, z1=z2 + 0.016)
+  | smooth(28)
+  | mat("brushed_ti", color=(0.82, 0.85, 0.90), metallic=1.0, roughness=0.10, coat=0.30, coat_roughness=0.02)
+
+lug_tl = extrude2d(points=[(-0.145, 0.215), (-0.088, 0.220), (-0.095, 0.335), (-0.130, 0.335)], z0=z2 - 0.020, z1=z2 + 0.016)
+  | smooth(28)
+  | mat("brushed_ti", color=(0.82, 0.85, 0.90), metallic=1.0, roughness=0.10, coat=0.30, coat_roughness=0.02)
+
+lug_br = extrude2d(points=[(0.088, -0.220), (0.095, -0.335), (0.130, -0.335), (0.145, -0.215)], z0=z2 - 0.020, z1=z2 + 0.016)
+  | smooth(28)
+  | mat("brushed_ti", color=(0.82, 0.85, 0.90), metallic=1.0, roughness=0.10, coat=0.30, coat_roughness=0.02)
+
+lug_bl = extrude2d(points=[(-0.145, -0.215), (-0.130, -0.335), (-0.095, -0.335), (-0.088, -0.220)], z0=z2 - 0.020, z1=z2 + 0.016)
+  | smooth(28)
+  | mat("brushed_ti", color=(0.82, 0.85, 0.90), metallic=1.0, roughness=0.10, coat=0.30, coat_roughness=0.02)
+
+# Integrated sculpted rose-gold end-link bars between lugs
+endlink_top = box(0.184, 0.044, 0.024, at=(0.0, 0.278, z2 - 0.002))
+  | bevel(all, 0.004, segs=2)
+  | mat("anthracite", color=(0.14, 0.16, 0.20), metallic=0.90, roughness=0.18, coat=0.25)
+
+endlink_bot = box(0.184, 0.044, 0.024, at=(0.0, -0.278, z2 - 0.002))
+  | bevel(all, 0.004, segs=2)
+  | mat("anthracite", color=(0.14, 0.16, 0.20), metallic=0.90, roughness=0.18, coat=0.25)
+
+lug_pin_top = cyl(0.006, 0.236, segs=24, axis="x", at=(0.0, 0.312, z2 - 0.002))
+  | mat("rose_gold", color=(0.98, 0.72, 0.54), metallic=1.0, roughness=0.035, coat=0.38, coat_roughness=0.01)
+
+lug_pin_bot = cyl(0.006, 0.236, segs=24, axis="x", at=(0.0, -0.312, z2 - 0.002))
+  | mat("rose_gold", color=(0.98, 0.72, 0.54), metallic=1.0, roughness=0.035, coat=0.38, coat_roughness=0.01)
+
+# Sculpted Crown Guards + Spinning Fluted 18K Rose-Gold Winding Crown at 3 o'clock!
+crown_guard_top = extrude2d(points=[(0.228, 0.028), (0.278, 0.034), (0.268, 0.072), (0.228, 0.088)], z0=z2 - 0.015, z1=z2 + 0.015)
+  | mat("brushed_ti", color=(0.82, 0.85, 0.90), metallic=1.0, roughness=0.09, coat=0.30)
+
+crown_guard_bot = extrude2d(points=[(0.228, -0.088), (0.268, -0.072), (0.278, -0.034), (0.228, -0.028)], z0=z2 - 0.015, z1=z2 + 0.015)
+  | mat("brushed_ti", color=(0.82, 0.85, 0.90), metallic=1.0, roughness=0.09, coat=0.30)
+
+crown_stem = cyl(0.012, 0.060, segs=24, axis="x", at=(0.246, 0.0, z2))
+  | mat("mirror_platinum", color=(0.95, 0.97, 0.995), metallic=1.0, roughness=0.025, coat=0.35)
+
+# Fluted winding crown built from a fine 24-tooth involute gear rotated onto +X axis!
+crown_fluted = gear(teeth=24, module=0.0023, h=0.030, bore=0.008)
+  | rot(0.0, 90.0, 0.0)
+  | rot(ang_crown, 0.0, 0.0)
+  | move(0.284 + 0.055 * ex, 0.0, z2)
+  | mat("rose_gold", color=(0.98, 0.72, 0.54), metallic=1.0, roughness=0.038, coat=0.40, coat_roughness=0.01)
+
+crown_cap_jewel = sphere(0.013, segs=24)
+  | scale(0.45, 1.0, 1.0)
+  | move(0.301 + 0.055 * ex, 0.0, z2)
+  | mat("ruby_crystal", color=(0.94, 0.06, 0.22), metallic=0.0, roughness=0.02, ior=1.77, transmission=0.90, emission=(0.45, 0.02, 0.08), emission_strength=0.65, coat=0.45)
+
+# =============================================================================
+# LAYER 3 — SKELETON ANTHRACITE LOWER MAINPLATE (OPENWORKED CUTOUTS)
+# =============================================================================
+z3 = z_base - 0.014 - 0.005 * ex
+
+skeleton_mainplate = extrude2d(
+    points=[(0.202 * cos(i * pi / 24.0), 0.202 * sin(i * pi / 24.0)) for i in range(48)],
+    holes=[
+      # Large 6 o'clock Tourbillon exhibition aperture!
+      [(0.066 * cos(i * pi / 12.0), -0.108 + 0.066 * sin(i * pi / 12.0)) for i in range(24)],
+      # Upper-left mainspring skeleton window
+      [(-0.084 + 0.048 * cos(i * pi / 10.0), 0.084 + 0.048 * sin(i * pi / 10.0)) for i in range(20)],
+      # Upper-right gear window
+      [(0.086 + 0.044 * cos(i * pi / 10.0), 0.066 + 0.044 * sin(i * pi / 10.0)) for i in range(20)],
+      # Lower-left auxiliary window
+      [(-0.088 + 0.032 * cos(i * pi / 8.0), -0.046 + 0.032 * sin(i * pi / 8.0)) for i in range(16)]
+    ],
+    z0=z3 - 0.005,
+    z1=z3 + 0.005
+  )
+  | mat("anthracite", color=(0.14, 0.16, 0.20), metallic=0.92, roughness=0.17, coat=0.22, coat_roughness=0.04)
+
+# =============================================================================
+# LAYER 4 — 6 MATHEMATICALLY MESHING INVOLUTE GEARS (EXACT SPEED RATIOS!)
+# =============================================================================
+z4 = z_base - 0.002 + 0.032 * ex
+
+# G1: Mainspring Barrel Wheel (38T, 18K Rose Gold satin-brushed with mirror coat!)
+gear_barrel = gear(teeth=38, module=0.0036, h=0.012, bore=0.018)
+  | rot(0.0, 0.0, ang_g1)
+  | move(g1_x, g1_y, z4)
+  | mat("rose_gold", color=(0.98, 0.72, 0.52), metallic=1.0, roughness=0.088, coat=0.38, coat_roughness=0.012, ior=2.5)
+
+barrel_drum = hollow_cyl(r_out=0.056, r_in=0.022, h=0.016, segs=48, at=(g1_x, g1_y, z4 + 0.002))
+  | mat("brushed_gold", color=(0.95, 0.70, 0.50), metallic=1.0, roughness=0.13, coat=0.28)
+
+barrel_hub = cyl(0.018, 0.022, segs=32, at=(g1_x, g1_y, z4 + 0.003))
+  | mat("mirror_platinum", color=(0.95, 0.97, 0.995), metallic=1.0, roughness=0.035, coat=0.40)
+
+# G2: Great Center Wheel (28T, Liquid Mirror Platinum at (0, 0))
+gear_center = gear(teeth=28, module=0.0036, h=0.010, bore=0.016)
+  | rot(0.0, 0.0, ang_g2)
+  | move(0.0, 0.0, z4)
+  | mat("mirror_platinum", color=(0.94, 0.96, 0.995), metallic=1.0, roughness=0.075, coat=0.40, coat_roughness=0.01)
+
+# G3: Third Wheel (22T, 18K Rose Gold)
+gear_third = gear(teeth=22, module=0.0036, h=0.010, bore=0.012)
+  | rot(0.0, 0.0, ang_g3)
+  | move(g3_x, g3_y, z4)
+  | mat("rose_gold", color=(0.98, 0.72, 0.52), metallic=1.0, roughness=0.085, coat=0.38, coat_roughness=0.01)
+
+# G4: Fourth Wheel (26T, Satin Rhodium)
+gear_fourth = gear(teeth=26, module=0.0036, h=0.010, bore=0.014)
+  | rot(0.0, 0.0, ang_g4)
+  | move(g4_x, g4_y, z4)
+  | mat("mirror_platinum", color=(0.92, 0.94, 0.98), metallic=1.0, roughness=0.085, coat=0.35)
+
+# G5: Crown Winding Wheel (18T, 18K Rose Gold)
+gear_winding = gear(teeth=18, module=0.0036, h=0.011, bore=0.010)
+  | rot(0.0, 0.0, ang_g5)
+  | move(g5_x, g5_y, z4)
+  | mat("rose_gold", color=(0.98, 0.74, 0.52), metallic=1.0, roughness=0.082, coat=0.40)
+
+# G6: Auxiliary Power-Reserve Wheel (20T, Champagne Gold)
+gear_aux = gear(teeth=20, module=0.0036, h=0.010, bore=0.011)
+  | rot(0.0, 0.0, ang_g6)
+  | move(g6_x, g6_y, z4)
+  | mat("champagne_gold", color=(0.97, 0.82, 0.56), metallic=1.0, roughness=0.085, coat=0.36)
+
+# =============================================================================
+# LAYER 5 — 6 O'CLOCK FLYING TOURBILLON CAGE & 3 HZ OSCILLATING BALANCE WHEEL
+# =============================================================================
+z5 = z_base + 0.008 + 0.078 * ex
+
+# Tourbillon 32T Drive Gear meshing directly with Center Wheel G2!
+gear_tourbillon = gear(teeth=32, module=0.0036, h=0.009, bore=0.044)
+  | rot(0.0, 0.0, ang_gt)
+  | move(gt_x, gt_y, z5 - 0.008)
+  | mat("rose_gold", color=(0.98, 0.72, 0.52), metallic=1.0, roughness=0.080, coat=0.40, coat_roughness=0.01)
+
+# Revolving 3-Arm Sculpted Mirror-Titanium Flying Tourbillon Carriage
+tourb_cage_ring = hollow_cyl(r_out=0.054, r_in=0.046, h=0.007, segs=48, at=(gt_x, gt_y, z5 + 0.004))
+  | mat("mirror_platinum", color=(0.96, 0.98, 1.0), metallic=1.0, roughness=0.060, coat=0.45, coat_roughness=0.008)
+
+tourb_cage_arms = box(0.050, 0.0075, 0.006, at=(0.025, 0.0, 0.0))
+  | pattern_radial(3, r=0.0, axis="z", union=false)
+  | rot(0.0, 0.0, ang_cage)
+  | move(gt_x, gt_y, z5 + 0.005)
+  | mat("mirror_platinum", color=(0.96, 0.98, 1.0), metallic=1.0, roughness=0.055, coat=0.45, coat_roughness=0.008)
+
+tourb_cage_pillars = cyl(0.0032, 0.020, segs=16, at=(0.0, 0.0, 0.0))
+  | pattern_radial(3, r=0.050, axis="z", union=false)
+  | rot(0.0, 0.0, ang_cage)
+  | move(gt_x, gt_y, z5 - 0.002)
+  | mat("blued_steel", color=(0.14, 0.42, 1.0), metallic=1.0, roughness=0.055, coat=0.42)
+
+# Free-Sprung 18K Rose-Gold Balance Wheel oscillating at 3 Hz inside the carriage!
+balance_rim = hollow_cyl(r_out=0.043, r_in=0.035, h=0.006, segs=48, at=(gt_x, gt_y, z5 - 0.001))
+  | mat("rose_gold", color=(0.99, 0.74, 0.50), metallic=1.0, roughness=0.075, coat=0.42)
+
+balance_spokes = box(0.038, 0.0045, 0.004, at=(0.019, 0.0, 0.0))
+  | pattern_radial(3, r=0.0, axis="z", union=false)
+  | rot(0.0, 0.0, ang_bal)
+  | move(gt_x, gt_y, z5 - 0.001)
+  | mat("rose_gold", color=(0.99, 0.74, 0.50), metallic=1.0, roughness=0.075, coat=0.42)
+
+balance_weights = cyl(0.0038, 0.0075, segs=12, at=(0.0, 0.0, 0.0))
+  | pattern_radial(8, r=0.039, axis="z", union=false)
+  | rot(0.0, 0.0, ang_bal)
+  | move(gt_x, gt_y, z5 - 0.001)
+  | mat("mirror_platinum", color=(0.96, 0.98, 1.0), metallic=1.0, roughness=0.040, coat=0.42)
+
+# Concentric Heat-Blued Steel Hairspring pulsing softly with balance oscillation
+hs_pulse = 1.0 + 0.06 * sin(time * 18.849556)
+hairspring_1 = torus(R=0.016 * hs_pulse, r=0.0014, segs=40, at=(gt_x, gt_y, z5 + 0.002))
+  | mat("blued_steel", color=(0.12, 0.44, 1.0), metallic=1.0, roughness=0.055, coat=0.45)
+hairspring_2 = torus(R=0.022 * hs_pulse, r=0.0014, segs=40, at=(gt_x, gt_y, z5 + 0.002))
+  | mat("blued_steel", color=(0.12, 0.44, 1.0), metallic=1.0, roughness=0.055, coat=0.45)
+hairspring_3 = torus(R=0.028 * hs_pulse, r=0.0014, segs=40, at=(gt_x, gt_y, z5 + 0.002))
+  | mat("blued_steel", color=(0.12, 0.44, 1.0), metallic=1.0, roughness=0.055, coat=0.45)
+
+# Glowing Pigeon-Blood Synthetic Ruby Center Cap Jewel + 18K Gold Chaton (scale BEFORE move!)
+tourb_chaton = hollow_cyl(r_out=0.013, r_in=0.0085, h=0.007, segs=32, at=(gt_x, gt_y, z5 + 0.007))
+  | mat("rose_gold", color=(0.99, 0.74, 0.52), metallic=1.0, roughness=0.060, coat=0.42)
+
+tourb_ruby = sphere(0.0095, segs=24)
+  | scale(1.0, 1.0, 0.55)
+  | move(gt_x, gt_y, z5 + 0.008)
+  | mat("ruby_crystal", color=(0.96, 0.06, 0.22), metallic=0.0, roughness=0.018, ior=1.77, transmission=0.90, emission=(0.55, 0.03, 0.10), emission_strength=0.95, coat=0.45)
+
+# =============================================================================
+# LAYER 6 — SCULPTED SKELETON UPPER BRIDGES, RUBY BEARINGS & BLUED SCREWS
+# =============================================================================
+z6 = z_base + 0.018 + 0.120 * ex
+
+# Sweeping 18K Rose-Gold Flying Tourbillon Lower-Span Arch Bridge
+bridge_tourb = extrude2d(
+    points=[
+      (-0.145, -0.100), (-0.068, -0.100), (-0.062, -0.116), (-0.145, -0.120)
+    ],
+    z0=z6 - 0.004,
+    z1=z6 + 0.004
+  )
+  | mat("rose_gold", color=(0.98, 0.72, 0.54), metallic=1.0, roughness=0.042, coat=0.38)
+
+bridge_tourb_r = extrude2d(
+    points=[
+      (0.068, -0.100), (0.145, -0.100), (0.145, -0.120), (0.062, -0.116)
+    ],
+    z0=z6 - 0.004,
+    z1=z6 + 0.004
+  )
+  | mat("rose_gold", color=(0.98, 0.72, 0.54), metallic=1.0, roughness=0.042, coat=0.38)
+
+# Sculpted Anthracite Main Gear-Train Skeleton Bridges (upper arch spanning G1 -> G2 -> G3 -> G4)
+bridge_upper_l = extrude2d(
+    points=[(-0.185, 0.072), (-0.095, 0.102), (0.014, 0.014), (0.014, -0.014), (-0.075, 0.066), (-0.185, 0.048)],
+    z0=z6 - 0.0045,
+    z1=z6 + 0.0045
+  )
+  | mat("anthracite", color=(0.15, 0.17, 0.22), metallic=0.92, roughness=0.14, coat=0.30)
+
+bridge_upper_r = extrude2d(
+    points=[(0.0, 0.014), (0.086, 0.068), (0.182, 0.082), (0.182, 0.056), (0.078, 0.036), (0.0, -0.014)],
+    z0=z6 - 0.0045,
+    z1=z6 + 0.0045
+  )
+  | mat("anthracite", color=(0.15, 0.17, 0.22), metallic=0.92, roughness=0.14, coat=0.30)
+
+bridge_mid_r = extrude2d(
+    points=[(0.064, 0.052), (0.084, 0.052), (0.130, -0.032), (0.102, -0.036)],
+    z0=z6 - 0.0045,
+    z1=z6 + 0.0045
+  )
+  | mat("anthracite", color=(0.15, 0.17, 0.22), metallic=0.92, roughness=0.14, coat=0.30)
+
+# 5 Pigeon-Blood Synthetic Ruby Jewel Bearings in 18K Gold Chatons (scale BEFORE move!)
+jewel_g1 = sphere(0.010, segs=20)
+  | scale(1.0, 1.0, 0.5)
+  | move(g1_x, g1_y, z6 + 0.005)
+  | mat("ruby_crystal", color=(0.96, 0.06, 0.22), metallic=0.0, roughness=0.02, ior=1.77, transmission=0.90, emission=(0.55, 0.03, 0.10), emission_strength=0.95)
+
+jewel_g3 = sphere(0.0085, segs=20)
+  | scale(1.0, 1.0, 0.5)
+  | move(g3_x, g3_y, z6 + 0.005)
+  | mat("ruby_crystal", color=(0.96, 0.06, 0.22), metallic=0.0, roughness=0.02, ior=1.77, transmission=0.90, emission=(0.55, 0.03, 0.10), emission_strength=0.95)
+
+jewel_g4 = sphere(0.009, segs=20)
+  | scale(1.0, 1.0, 0.5)
+  | move(g4_x, g4_y, z6 + 0.005)
+  | mat("ruby_crystal", color=(0.96, 0.06, 0.22), metallic=0.0, roughness=0.02, ior=1.77, transmission=0.90, emission=(0.55, 0.03, 0.10), emission_strength=0.95)
+
+jewel_g5 = sphere(0.0075, segs=20)
+  | scale(1.0, 1.0, 0.5)
+  | move(g5_x, g5_y, z6 + 0.005)
+  | mat("ruby_crystal", color=(0.96, 0.06, 0.22), metallic=0.0, roughness=0.02, ior=1.77, transmission=0.90, emission=(0.55, 0.03, 0.10), emission_strength=0.95)
+
+jewel_g6 = sphere(0.008, segs=20)
+  | scale(1.0, 1.0, 0.5)
+  | move(g6_x, g6_y, z6 + 0.005)
+  | mat("ruby_crystal", color=(0.96, 0.06, 0.22), metallic=0.0, roughness=0.02, ior=1.77, transmission=0.90, emission=(0.55, 0.03, 0.10), emission_strength=0.95)
+
+# Gold chaton bezels around the ruby jewels
+chaton_ring_1 = torus(R=0.0115, r=0.0022, segs=28, at=(g1_x, g1_y, z6 + 0.005))
+  | mat("rose_gold", color=(0.99, 0.74, 0.52), metallic=1.0, roughness=0.032, coat=0.40)
+chaton_ring_3 = torus(R=0.010, r=0.0020, segs=28, at=(g3_x, g3_y, z6 + 0.005))
+  | mat("rose_gold", color=(0.99, 0.74, 0.52), metallic=1.0, roughness=0.032, coat=0.40)
+chaton_ring_4 = torus(R=0.0105, r=0.0020, segs=28, at=(g4_x, g4_y, z6 + 0.005))
+  | mat("rose_gold", color=(0.99, 0.74, 0.52), metallic=1.0, roughness=0.032, coat=0.40)
+
+# Heat-Blued Steel Bridge Mounting Screws
+bridge_screws = cyl(0.0065, 0.006, segs=16, at=[(-0.165, 0.060, z6 + 0.004), (0.165, 0.068, z6 + 0.004), (-0.128, -0.110, z6 + 0.004), (0.128, -0.110, z6 + 0.004), (-0.036, 0.042, z6 + 0.004), (0.044, 0.030, z6 + 0.004)])
+  | mat("blued_steel", color=(0.10, 0.34, 0.96), metallic=1.0, roughness=0.035, coat=0.42)
+
+# =============================================================================
+# LAYER 7 — SKELETON CHAPTER RING, 12 BATON INDICES & SUPER-LUMINOVA MARKERS
+# =============================================================================
+z7 = z_base + 0.025 + 0.162 * ex
+
+chapter_ring = hollow_cyl(r_out=0.203, r_in=0.180, h=0.008, segs=96, at=(0, 0, z7))
+  | mat("anthracite", color=(0.06, 0.07, 0.095), metallic=0.82, roughness=0.18, coat=0.35)
+
+# 12 Faceted Platinum Baton Hour Markers
+hour_markers = box(0.024, 0.0085, 0.006, at=(0.172, 0.0, z7 + 0.004))
+  | pattern_radial(12, r=0.0, axis="z", union=false)
+  | mat("mirror_platinum", color=(0.96, 0.98, 1.0), metallic=1.0, roughness=0.020, coat=0.42)
+
+# Luminous Ice-Cyan Super-LumiNova Inlays on all 12 Hour Markers!
+lume_markers = box(0.017, 0.0036, 0.0025, at=(0.172, 0.0, z7 + 0.0072))
+  | pattern_radial(12, r=0.0, axis="z", union=false)
+  | mat("superluminova", color=(0.35, 0.92, 1.0), emission=(0.30, 0.88, 1.0), emission_strength=2.6)
+
+# 60 Fine Gold Minute-Track Ticks
+minute_ticks = box(0.008, 0.0020, 0.0022, at=(0.193, 0.0, z7 + 0.0045))
+  | pattern_radial(60, r=0.0, axis="z", union=false)
+  | mat("rose_gold", color=(0.98, 0.74, 0.54), metallic=1.0, roughness=0.04)
+
+# =============================================================================
+# LAYER 8 — FACETED DAUPHINE HANDS & SWEEPING BLUED SECONDS HAND
+# =============================================================================
+z8 = z_base + 0.032 + 0.200 * ex
+
+# Faceted Dauphine Hour Hand (18K Rose Gold + Ice-Cyan Lume tip)
+hand_hour = extrude2d(points=[(-0.024, -0.005), (0.0, -0.011), (0.118, 0.0), (0.0, 0.011), (-0.024, 0.005)], z0=-0.002, z1=0.0025)
+  | rot(0.0, 0.0, ang_hr)
+  | move(0.0, 0.0, z8)
+  | mat("rose_gold", color=(0.99, 0.74, 0.52), metallic=1.0, roughness=0.025, coat=0.42)
+
+hand_hour_lume = box(0.056, 0.0035, 0.0018, at=(0.058, 0.0, 0.0028))
+  | rot(0.0, 0.0, ang_hr)
+  | move(0.0, 0.0, z8)
+  | mat("superluminova", color=(0.35, 0.92, 1.0), emission=(0.30, 0.88, 1.0), emission_strength=2.4)
+
+# Faceted Dauphine Minute Hand (Mirror Platinum + Ice-Cyan Lume tip)
+hand_min = extrude2d(points=[(-0.030, -0.004), (0.0, -0.009), (0.168, 0.0), (0.0, 0.009), (-0.030, 0.004)], z0=-0.0018, z1=0.0022)
+  | rot(0.0, 0.0, ang_min)
+  | move(0.0, 0.0, z8 + 0.0055)
+  | mat("mirror_platinum", color=(0.96, 0.98, 1.0), metallic=1.0, roughness=0.020, coat=0.45)
+
+hand_min_lume = box(0.088, 0.0030, 0.0016, at=(0.088, 0.0, 0.0025))
+  | rot(0.0, 0.0, ang_min)
+  | move(0.0, 0.0, z8 + 0.0055)
+  | mat("superluminova", color=(0.35, 0.92, 1.0), emission=(0.30, 0.88, 1.0), emission_strength=2.4)
+
+# Needle-Thin Sweeping Heat-Blued Steel Seconds Hand + Counterweight
+hand_sec = extrude2d(points=[(-0.046, -0.0022), (0.184, -0.0012), (0.184, 0.0012), (-0.046, 0.0022)], z0=-0.0012, z1=0.0012)
+  | rot(0.0, 0.0, ang_sec)
+  | move(0.0, 0.0, z8 + 0.0105)
+  | mat("blued_steel", color=(0.14, 0.42, 1.0), metallic=1.0, roughness=0.030, coat=0.45)
+
+# Mirror-Polished Center Cannon Pinion Cap
+center_cap = cyl(0.014, 0.020, segs=32, at=(0.0, 0.0, z8 + 0.004))
+  | bevel(top_rim, 0.003, segs=3)
+  | mat("mirror_platinum", color=(0.96, 0.98, 1.0), metallic=1.0, roughness=0.018, coat=0.45)
+
+# =============================================================================
+# LAYER 9 — OCTAGONAL 18K ROSE-GOLD BEZEL, 8 HEX SCREWS & SAPPHIRE CRYSTAL RIM
+# =============================================================================
+z9 = z_base + 0.026 + 0.245 * ex
+
+R_bez = 0.246
+bezel_oct = extrude2d(
+    points=[
+      (R_bez * c_oct, R_bez * s_oct),
+      (R_bez * s_oct, R_bez * c_oct),
+      (-R_bez * s_oct, R_bez * c_oct),
+      (-R_bez * c_oct, R_bez * s_oct),
+      (-R_bez * c_oct, -R_bez * s_oct),
+      (-R_bez * s_oct, -R_bez * c_oct),
+      (R_bez * s_oct, -R_bez * c_oct),
+      (R_bez * c_oct, -R_bez * s_oct)
+    ],
+    holes=[
+      [(0.194 * cos(i * pi / 20.0), 0.194 * sin(i * pi / 20.0)) for i in range(40)]
+    ],
+    z0=z9 - 0.010,
+    z1=z9 + 0.012
+  )
+  | smooth(24)
+  | mat("rose_gold", color=(0.98, 0.72, 0.52), metallic=1.0, roughness=0.095, coat=0.40, coat_roughness=0.012, ior=2.5, micro_roughness=0.018)
+
+# Inner polished platinum bezel chamfer catching razor-crisp starlight glints!
+bezel_inner_rim = torus(R=0.195, r=0.0042, segs=72, at=(0, 0, z9 + 0.012))
+  | mat("mirror_platinum", color=(0.96, 0.98, 1.0), metallic=1.0, roughness=0.018, coat=0.45)
+
+# 8 Signature Recessed Mirror-Platinum Hexagonal Bezel Screws!
+bezel_screws = cyl(0.0082, 0.005, segs=6, at=(0, 0, z9 + 0.0125))
+  | pattern_radial(8, r=0.214, axis="z", union=false)
+  | rot(0, 0, 22.5)
+  | mat("mirror_platinum", color=(0.96, 0.98, 1.0), metallic=1.0, roughness=0.020, coat=0.45)
+
+# Chamfered Sapphire Exhibition Crystal Rim (optical glass IOR 1.77!)
+sapphire_rim = hollow_cyl(r_out=0.194, r_in=0.184, h=0.010, segs=72, at=(0, 0, z9 + 0.016))
+  | mat("sapphire_glass", color=(0.94, 0.97, 1.0), metallic=0.0, roughness=0.01, ior=1.77, transmission=0.95, coat=0.50)
+
+# Delicate floating diamond stardust bokeh motes in far obsidian space
+mote_dz = 0.06 * t
+stardust_1 = sphere(0.0018, at=(-0.52, 1.42, 0.36 + mote_dz))
+  | mat("mote", color=(0.92, 0.95, 1.0), emission=(0.92, 0.95, 1.0), emission_strength=4.2)
+stardust_2 = sphere(0.0016, at=(0.58, 1.62, 0.52 + mote_dz * 0.8))
+  | mat("mote", color=(1.0, 0.88, 0.72), emission=(1.0, 0.88, 0.72), emission_strength=4.0)
+stardust_3 = sphere(0.0015, at=(0.12, 1.78, 0.62 + mote_dz * 1.1))
+  | mat("mote", color=(0.82, 0.94, 1.0), emission=(0.82, 0.94, 1.0), emission_strength=3.8)
+stardust_4 = sphere(0.0017, at=(-0.68, 1.54, 0.28 + mote_dz * 0.9))
+  | mat("mote", color=(0.95, 0.97, 1.0), emission=(0.95, 0.97, 1.0), emission_strength=4.0)
+
+# =============================================================================
+# GENEVA HAUTE HORLOGERIE 7-LIGHT OBSIDIAN STUDIO RIG (DYNAMIC SWEEPING LIGHT!)
+# =============================================================================
+world(color=(0.0016, 0.0020, 0.0030), strength=1.0)
+
+# Overhead Sweeping Platinum Ribbon Softbox ("扫光" — stays left in Act 6 so right text stays pure black!)
+sw_ang = time * 0.34
+sw_x = select(is_a6, lerp(-0.42, -0.58, e6), 0.72 * cos(sw_ang))
+sw_y = select(is_a6, -0.40, -0.52 + 0.30 * sin(sw_ang))
+light_area(pos=(sw_x, sw_y, 1.28), target=(sw_x * 1.15, sw_y - 0.15, 0.10), width=2.05, height=0.52, color=(0.97, 0.985, 1.0), strength=14.0, gradient=true, visible=false)
+
+# Broad Overhead Silk Canopy Softbox (illuminates horizontal 18K rose-gold bezel & skeleton gears evenly!)
+light_area(pos=(-0.20, 0.35, 1.55), target=(0.0, 0.0, 0.14), width=1.90, height=1.55, color=(0.98, 0.96, 0.94), strength=5.6, gradient=true, visible=false)
+
+# Front-Left Broad Cool-Platinum Sculpting Key Softbox
+light_area(pos=(-1.35, -1.05, 0.85), target=(-0.15, -0.04, 0.10), width=1.45, height=1.10, color=(0.94, 0.97, 1.0), strength=6.4, gradient=true, visible=false)
+
+# Front-Right Warm-Champagne Gold Accent Softbox (makes 18K Rose Gold glow like liquid fire!)
+light_area(pos=(1.25, -1.02, 0.76), target=(0.08, -0.04, 0.12), width=1.35, height=0.95, color=(1.0, 0.90, 0.76), strength=5.8, gradient=true, visible=false)
+
+# Rear-Right Razor Ice-White Rim Strip
+light_area(pos=(1.05, 0.92, 0.94), target=(0.0, -0.04, 0.12), width=0.34, height=1.20, color=(0.86, 0.95, 1.0), strength=20.0, gradient=true, visible=false)
+
+# Rear-Left High Rim Strip
+light_area(pos=(-1.02, 0.98, 0.88), target=(0.0, -0.04, 0.12), width=0.38, height=1.20, color=(0.94, 0.97, 1.0), strength=16.0, gradient=true, visible=false)
+
+# Low Warm-Gold Kicker (catches underside of levitating gears during Act 2 Exploded View!)
+light_area(pos=(0.82, -0.88, 0.26), target=(-0.08, 0.10, 0.18), width=0.80, height=0.32, color=(1.0, 0.88, 0.70), strength=4.8, gradient=true, visible=false)
+
+# Tight Gallery Pool Overhead Spotlight (illuminates Tourbillon aperture & obsidian reflection!)
+light_spot(pos=(-0.08, -0.16, 1.75), target=(0.0, -0.02, 0.14), color=(0.96, 0.98, 1.0), energy=26.0, angle=38, blend=0.88, radius=0.10)
+
+# =============================================================================
+# 60-SECOND 6-ACT CINEMATIC CAMERA CHOREOGRAPHY
+# =============================================================================
+
+# Act 1 (0..9s): Sweeping 3/4 Hero Orbit (Breakdown Intro 0..4.5s -> Majestic Reveal 4.5..9s)
+a1_ang = lerp(-132.0 * pi / 180.0, -52.0 * pi / 180.0, e1)
+a1_rad = lerp(1.36, 1.18, e1)
+c1_x = cos(a1_ang) * a1_rad
+c1_y = sin(a1_ang) * a1_rad
+c1_z = lerp(0.68, 0.84, e1)
+t1_x = 0.0
+t1_y = 0.0
+t1_z = 0.145
+
+# Act 2 (9..21s): Exploded Horology — Frame all 10 floating layers cleanly from plinth to bezel!
+a2_ang = lerp(-58.0 * pi / 180.0, -148.0 * pi / 180.0, e2)
+a2_rad = lerp(1.22, 1.42, sin(e2 * pi))
+c2_x = cos(a2_ang) * a2_rad
+c2_y = sin(a2_ang) * a2_rad
+c2_z = lerp(0.72, 0.44, sin(e2 * pi)) + 0.16 * ex
+t2_x = 0.0
+t2_y = 0.0
+t2_z = 0.155 + 0.105 * ex
+
+# Act 3 (21..33s): 90mm Macro Dolly across 6-o'clock Flying Tourbillon -> Center -> Mainspring Barrel!
+c3_x = lerp(0.24, -0.26, e3)
+c3_y = lerp(-0.58, -0.46, e3)
+c3_z = lerp(0.49, 0.53, sin(e3 * pi))
+t3_x = lerp(0.01, -0.04, e3)
+t3_y = lerp(-0.105, 0.02, e3)
+t3_z = 0.162
+
+# Act 4 (33..43s): Low-Angle Sculptural Case, Bezel & Spinning Fluted Crown Dolly ("扫光")
+a4_ang = lerp(-14.0 * pi / 180.0, -82.0 * pi / 180.0, e4)
+a4_rad = lerp(0.88, 0.96, e4)
+c4_x = cos(a4_ang) * a4_rad
+c4_y = sin(a4_ang) * a4_rad
+c4_z = lerp(0.30, 0.42, e4)
+t4_x = lerp(0.16, 0.02, e4)
+t4_y = lerp(-0.02, -0.02, e4)
+t4_z = 0.152
+
+# Act 5 (43..51.5s): High-Altitude Zenith Crane Panorama (full octagonal watch + obsidian rim!)
+a5_ang = lerp(-96.0 * pi / 180.0, -48.0 * pi / 180.0, e5)
+a5_rad = lerp(1.16, 0.78, e5)
+c5_x = cos(a5_ang) * a5_rad
+c5_y = sin(a5_ang) * a5_rad
+c5_z = lerp(0.72, 1.24, e5)
+t5_x = 0.0
+t5_y = -0.01
+t5_z = 0.150
+
+# Act 6 (51.5..60s): Geneva Signature End Card (Hero Cleanly Left + Jet-Black Right for Typography!)
+c6_x = lerp(-0.34, -0.42, e6)
+c6_y = lerp(-1.42, -1.52, e6)
+c6_z = lerp(0.86, 0.92, e6)
+t6_x = lerp(0.28, 0.31, e6)
+t6_y = -0.02
+t6_z = 0.150
+
+# Select active camera per Act
+cam_x = select(is_a6, c6_x, select(is_a5, c5_x, select(is_a4, c4_x, select(is_a3, c3_x, select(is_a2, c2_x, c1_x)))))
+cam_y = select(is_a6, c6_y, select(is_a5, c5_y, select(is_a4, c4_y, select(is_a3, c3_y, select(is_a2, c2_y, c1_y)))))
+cam_z = select(is_a6, c6_z, select(is_a5, c5_z, select(is_a4, c4_z, select(is_a3, c3_z, select(is_a2, c2_z, c1_z)))))
+
+tgt_x = select(is_a6, t6_x, select(is_a5, t5_x, select(is_a4, t4_x, select(is_a3, t3_x, select(is_a2, t2_x, t1_x)))))
+tgt_y = select(is_a6, t6_y, select(is_a5, t5_y, select(is_a4, t4_y, select(is_a3, t3_y, select(is_a2, t2_y, t1_y)))))
+tgt_z = select(is_a6, t6_z, select(is_a5, t5_z, select(is_a4, t4_z, select(is_a3, t3_z, select(is_a2, t2_z, t1_z)))))
+
+lens_mm = select(is_a6, lerp(58.0, 60.0, e6), select(is_a5, lerp(60.0, 68.0, e5), select(is_a4, lerp(74.0, 68.0, e4), select(is_a3, lerp(86.0, 90.0, e3), select(is_a2, 54.0, 58.0)))))
+fstop_v = select(is_a6, 7.1, select(is_a5, 6.3, select(is_a4, 4.8, select(is_a3, 4.5, select(is_a2, 5.6, 6.3)))))
+
+camera(pos=(cam_x, cam_y, cam_z), target=(tgt_x, tgt_y, tgt_z), lens=lens_mm, fstop=fstop_v, blades=9)
+
+# =============================================================================
+# CRISP OPTICAL POST-FX (ZERO-FOG BLOOM + FULL-RES KAWASE 4-PT GLARE + AGX)
+# =============================================================================
+fade_in = smoothstep(0.0, 0.7, time)
+fade_out = 1.0 - smoothstep(58.2, 60.0, time)
+post(
+  exposure=0.20,
+  contrast=1.10,
+  streaks=0.20,
+  streaks_threshold=4.0,
+  streaks_count=4,
+  streaks_angle=32,
+  bloom=0.060,
+  bloom_threshold=2.0,
+  bloom_radius=11,
+  denoise=true,
+  vignette=0.22,
+  fade=fade_in * fade_out
+)
+
+# =============================================================================
+# GENEVA HAUTE HORLOGERIE END CARD TYPOGRAPHY (FADES IN ACT 6: 52.5..60s)
+# =============================================================================
+card_alpha = smoothstep(52.4, 54.2, time) * fade_out
+title(
+  eyebrow="HAUTE HORLOGERIE  ·  PURE RUST METAL GPU",
+  text="CHRONO - 01",
+  subtitle="SKELETON  TOURBILLON",
+  caption="7 MESHING GEARS  ·  18K ROSE GOLD  ·  1.8 MB ENGINE",
+  footer="GITHUB.COM/LZY5818957/FORMA",
+  x=0.73, y=0.50,
+  alpha=card_alpha,
+  color=(0.96, 0.975, 1.0),
+  divider=true
+)
+
+# =============================================================================
+# 60-SECOND CHOREOGRAPHED 48 KHZ PROCEDURAL LUXURY SOUNDTRACK
+# =============================================================================
+audio_pad(root=73.42, gain=0.82)
+
+# Act 1 Breakdown Wipes (0..9s)
+audio_impact(at=0.10, f_start=88, f_end=36.7, dur=1.4, gain=0.32)
+audio_riser(at=1.10, dur=0.60, gain=0.11)
+audio_chime(at=1.20, freq=1174.66, dur=1.6, gain=0.07, pan=-0.25)
+audio_riser(at=2.55, dur=0.70, gain=0.13)
+audio_impact(at=2.65, f_start=96, f_end=36.7, dur=1.5, gain=0.36)
+audio_chime(at=2.70, freq=1318.51, dur=1.9, gain=0.09, pan=0.25)
+audio_chime(at=6.20, freq=1760.0, dur=2.2, gain=0.07, pan=-0.18)
+
+# Act 2 Zero-G Exploded Assembly (9..21s)
+audio_riser(at=8.60, dur=0.90, gain=0.14)
+audio_impact(at=9.15, f_start=104, f_end=36.7, dur=1.8, gain=0.36)
+audio_chime(at=10.50, freq=1174.66, dur=1.8, gain=0.08, pan=-0.30)
+audio_chime(at=12.40, freq=1479.98, dur=2.0, gain=0.08, pan=0.30)
+audio_click(at=17.80, gain=0.22)
+audio_click(at=18.50, gain=0.24)
+audio_click(at=19.20, gain=0.26)
+audio_click(at=19.85, gain=0.30)
+audio_riser(at=19.60, dur=0.85, gain=0.15)
+audio_impact(at=20.45, f_start=118, f_end=36.7, dur=2.0, gain=0.42)
+
+# Act 3 Macro Tourbillon & Gear Train (21..33s — rhythmic precision ticks & crystalline chimes!)
+audio_chime(at=21.20, freq=1760.0, dur=2.0, gain=0.08, pan=-0.25)
+audio_click(at=22.50, gain=0.14)
+audio_click(at=24.00, gain=0.14)
+audio_chime(at=25.20, freq=1318.51, dur=2.2, gain=0.08, pan=0.25)
+audio_click(at=26.50, gain=0.14)
+audio_click(at=28.00, gain=0.14)
+audio_chime(at=29.40, freq=1975.53, dur=2.2, gain=0.07, pan=-0.20)
+audio_click(at=31.00, gain=0.16)
+
+# Act 4 Sculptural Case & Fluted Crown Sweep (33..43s)
+audio_riser(at=32.30, dur=0.75, gain=0.13)
+audio_impact(at=33.05, f_start=98, f_end=41.2, dur=1.7, gain=0.36)
+audio_chime(at=35.50, freq=1174.66, dur=2.0, gain=0.08, pan=0.28)
+audio_chime(at=39.20, freq=1479.98, dur=2.2, gain=0.08, pan=-0.28)
+
+# Act 5 Zenith Crane Panorama (43..51.5s)
+audio_riser(at=42.20, dur=0.85, gain=0.14)
+audio_impact(at=43.05, f_start=108, f_end=36.7, dur=1.9, gain=0.38)
+audio_chime(at=45.00, freq=1318.51, dur=2.4, gain=0.09, pan=-0.22)
+audio_chime(at=48.20, freq=1760.0, dur=2.5, gain=0.09, pan=0.22)
+
+# Act 6 Parisian Luxury End Card (51.5..60s)
+audio_riser(at=50.70, dur=0.85, gain=0.16)
+audio_impact(at=51.55, f_start=114, f_end=36.7, dur=2.6, gain=0.44)
+audio_chime(at=52.30, freq=1174.66, dur=3.2, gain=0.10, pan=-0.32)
+audio_chime(at=52.85, freq=1479.98, dur=3.2, gain=0.09, pan=0.0)
+audio_chime(at=53.40, freq=1760.0, dur=3.4, gain=0.09, pan=0.32)
+audio_chime(at=56.20, freq=2349.32, dur=3.0, gain=0.06, pan=0.15)

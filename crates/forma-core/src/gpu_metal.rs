@@ -44,6 +44,21 @@ pub struct GpuBvhNode {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct GpuInstance {
+    pub inv_r0: [f32; 4],
+    pub inv_r1: [f32; 4],
+    pub inv_r2: [f32; 4],
+    pub nrm_r0: [f32; 4],
+    pub nrm_r1: [f32; 4],
+    pub nrm_r2: [f32; 4],
+    pub blas_node_base: u32,
+    pub blas_tri_base: u32,
+    pub blas_mat_base: u32,
+    pub _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct GpuTri {
     pub p0: [f32; 3],
     pub mat_idx: u32,
@@ -178,6 +193,11 @@ pub struct GpuParams {
     pub hdri_height: u32,
     pub hdri_rot_rad: f32,
     pub hdri_strength: f32,
+    // 2-Level Hardware BVH Instancing (Static BVH + TLAS -> BLAS)
+    pub has_static_bvh: u32,
+    pub n_tlas_nodes: u32,
+    pub _inst_pad0: u32,
+    pub _inst_pad1: u32,
 }
 
 #[repr(C)]
@@ -721,6 +741,8 @@ pub fn trace_metal_band_f4(
     tex_descs: &[GpuTexDesc],
     texels: &[[u8; 4]],
     hdri_pixels: &[[f32; 4]],
+    tlas_nodes: &[GpuBvhNode],
+    tlas_insts: &[GpuInstance],
     base_params: GpuParams,
 ) -> Result<(Vec<[f32; 4]>, Vec<[f32; 4]>, Vec<[f32; 4]>), String> {
     let eng = METAL_ENGINE
@@ -745,6 +767,8 @@ pub fn trace_metal_band_f4(
             tex_descs,
             texels,
             hdri_pixels,
+            tlas_nodes,
+            tlas_insts,
             base_params,
         );
     }
@@ -766,8 +790,11 @@ pub fn trace_metal_band_f4(
                 p.y_offset = base_params.y_offset + local_y as u32;
                 p.y_count = y_count as u32;
                 handles.push(scope.spawn(move || {
-                    dispatch_trace_band(ctx, nodes, tris, mats, areas, spots, points, tex_descs, texels, hdri_pixels, p)
-                        .map(|(hc, ac, nc)| (local_y, y_count, hc, ac, nc))
+                    dispatch_trace_band(
+                        ctx, nodes, tris, mats, areas, spots, points, tex_descs, texels, hdri_pixels,
+                        tlas_nodes, tlas_insts, p,
+                    )
+                    .map(|(hc, ac, nc)| (local_y, y_count, hc, ac, nc))
                 }));
             }
             handles.into_iter().map(|h| h.join().unwrap()).collect()
@@ -849,6 +876,8 @@ pub fn render_metal_gpu_rgb(
     tex_descs: &[GpuTexDesc],
     texels: &[[u8; 4]],
     hdri_pixels: &[[f32; 4]],
+    tlas_nodes: &[GpuBvhNode],
+    tlas_insts: &[GpuInstance],
     base_params: GpuParams,
     post: &crate::studio::PostConfig,
     fade: f32,
@@ -876,6 +905,8 @@ pub fn render_metal_gpu_rgb(
             tex_descs,
             texels,
             hdri_pixels,
+            tlas_nodes,
+            tlas_insts,
             base_params,
             post,
             fade,
@@ -904,8 +935,11 @@ pub fn render_metal_gpu_rgb(
                 p.y_offset = y_start as u32;
                 p.y_count = y_count as u32;
                 handles.push(scope.spawn(move || {
-                    dispatch_trace_band(ctx, nodes, tris, mats, areas, spots, points, tex_descs, texels, hdri_pixels, p)
-                        .map(|(hc, ac, nc)| (y_start, y_count, hc, ac, nc))
+                    dispatch_trace_band(
+                        ctx, nodes, tris, mats, areas, spots, points, tex_descs, texels, hdri_pixels,
+                        tlas_nodes, tlas_insts, p,
+                    )
+                    .map(|(hc, ac, nc)| (y_start, y_count, hc, ac, nc))
                 }));
             }
             handles.into_iter().map(|h| h.join().unwrap()).collect()
@@ -964,6 +998,8 @@ fn dispatch_single_gpu_full(
     tex_descs: &[GpuTexDesc],
     texels: &[[u8; 4]],
     hdri_pixels: &[[f32; 4]],
+    tlas_nodes: &[GpuBvhNode],
+    tlas_insts: &[GpuInstance],
     params: GpuParams,
     post: &crate::studio::PostConfig,
     fade: f32,
@@ -985,6 +1021,8 @@ fn dispatch_single_gpu_full(
             let b_tex_descs = new_buffer_bytes(dev, tex_descs)?;
             let b_texels = new_buffer_bytes(dev, texels)?;
             let b_hdri = new_buffer_bytes(dev, hdri_pixels)?;
+            let b_tlas_nodes = new_buffer_bytes(dev, tlas_nodes)?;
+            let b_tlas_insts = new_buffer_bytes(dev, tlas_insts)?;
             let b_hdr = new_buffer_empty(dev, out_bytes)?;
             let b_alb = new_buffer_empty(dev, out_bytes)?;
             let b_nrm = new_buffer_empty(dev, out_bytes)?;
@@ -1010,6 +1048,8 @@ fn dispatch_single_gpu_full(
             set_buffer(enc, b_tex_descs, 0, 10);
             set_buffer(enc, b_texels, 0, 11);
             set_buffer(enc, b_hdri, 0, 12);
+            set_buffer(enc, b_tlas_nodes, 0, 13);
+            set_buffer(enc, b_tlas_insts, 0, 14);
             let grid = MTLSize { width: w, height: h, depth: 1 };
             dispatch_threads(enc, grid, safe_tg(ctx.pso_trace, 8, 8));
             msg0_void(enc, "endEncoding");
@@ -1032,7 +1072,10 @@ fn dispatch_single_gpu_full(
                 Ok(std::slice::from_raw_parts(p_rgb, w * h * 3).to_vec())
             };
 
-            for b in [b_nodes, b_tris, b_mats, b_areas, b_spots, b_points, b_tex_descs, b_texels, b_hdri, b_hdr, b_alb, b_nrm] {
+            for b in [
+                b_nodes, b_tris, b_mats, b_areas, b_spots, b_points, b_tex_descs, b_texels, b_hdri,
+                b_tlas_nodes, b_tlas_insts, b_hdr, b_alb, b_nrm,
+            ] {
                 if !b.is_null() {
                     msg0_void(b, "release");
                 }
@@ -1061,6 +1104,8 @@ fn dispatch_trace_band(
     tex_descs: &[GpuTexDesc],
     texels: &[[u8; 4]],
     hdri_pixels: &[[f32; 4]],
+    tlas_nodes: &[GpuBvhNode],
+    tlas_insts: &[GpuInstance],
     params: GpuParams,
 ) -> Result<(Vec<[f32; 4]>, Vec<[f32; 4]>, Vec<[f32; 4]>), String> {
     unsafe {
@@ -1079,6 +1124,8 @@ fn dispatch_trace_band(
             let b_tex_descs = new_buffer_bytes(dev, tex_descs)?;
             let b_texels = new_buffer_bytes(dev, texels)?;
             let b_hdri = new_buffer_bytes(dev, hdri_pixels)?;
+            let b_tlas_nodes = new_buffer_bytes(dev, tlas_nodes)?;
+            let b_tlas_insts = new_buffer_bytes(dev, tlas_insts)?;
             let b_hdr = new_buffer_empty(dev, out_bytes)?;
             let b_alb = new_buffer_empty(dev, out_bytes)?;
             let b_nrm = new_buffer_empty(dev, out_bytes)?;
@@ -1103,6 +1150,8 @@ fn dispatch_trace_band(
             set_buffer(enc, b_tex_descs, 0, 10);
             set_buffer(enc, b_texels, 0, 11);
             set_buffer(enc, b_hdri, 0, 12);
+            set_buffer(enc, b_tlas_nodes, 0, 13);
+            set_buffer(enc, b_tlas_insts, 0, 14);
             let grid = MTLSize {
                 width: params.width as usize,
                 height: params.y_count as usize,
@@ -1128,7 +1177,10 @@ fn dispatch_trace_band(
                 ))
             };
 
-            for b in [b_nodes, b_tris, b_mats, b_areas, b_spots, b_points, b_tex_descs, b_texels, b_hdri, b_hdr, b_alb, b_nrm] {
+            for b in [
+                b_nodes, b_tris, b_mats, b_areas, b_spots, b_points, b_tex_descs, b_texels, b_hdri,
+                b_tlas_nodes, b_tlas_insts, b_hdr, b_alb, b_nrm,
+            ] {
                 if !b.is_null() {
                     msg0_void(b, "release");
                 }

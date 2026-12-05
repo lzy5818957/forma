@@ -282,6 +282,19 @@ impl Default for SkyConfig {
     }
 }
 
+/// Hardware-instanced 3D asset scatter group (1 cached BLAS BVH + thousands of zero-copy TLAS transforms!).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstanceGroup {
+    pub path: String,
+    /// Little-endian float32 binary table of `[x, y, z, yaw_rad, sx, sy, sz]` (7 f32s per instance).
+    pub transforms_path: String,
+    pub wind_strength: f32,
+    pub wind_speed: f32,
+    pub wind_scale: f32,
+    pub wind_dir: [f32; 2],
+    pub time_sec: f32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StudioConfig {
     pub camera: Option<StudioCamera>,
@@ -293,6 +306,8 @@ pub struct StudioConfig {
     #[serde(default)]
     pub time_sec: f32,
     pub lights: Vec<StudioLight>,
+    #[serde(default)]
+    pub instances: Vec<InstanceGroup>,
     pub post: PostConfig,
     pub overlays: Vec<TitleOverlay>,
     pub audio_cues: Vec<AudioCue>,
@@ -309,6 +324,7 @@ impl Default for StudioConfig {
             sky: SkyConfig::default(),
             time_sec: 0.0,
             lights: Vec::new(),
+            instances: Vec::new(),
             post: PostConfig::default(),
             overlays: Vec::new(),
             audio_cues: Vec::new(),

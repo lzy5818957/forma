@@ -38,6 +38,7 @@ pub const SHADER_BARK: u32 = 3;
 pub const SHADER_FOLIAGE: u32 = 4;
 pub const SHADER_WATERFALL: u32 = 5;
 pub const SHADER_WOOD: u32 = 6;
+pub const SHADER_ALPINE: u32 = 7;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Material {
@@ -99,8 +100,9 @@ impl Material {
             "foliage" | "leaf" | "leaves" | "maple" => Ok(SHADER_FOLIAGE),
             "waterfall" | "foam" | "cascade" => Ok(SHADER_WATERFALL),
             "wood" | "timber" | "lacquer" => Ok(SHADER_WOOD),
+            "alpine" | "mountain" | "alps" | "imax_alpine" => Ok(SHADER_ALPINE),
             other => Err(format!(
-                "unknown shader '{other}' (expected standard, water, moss_rock, bark, foliage, waterfall, or wood)"
+                "unknown shader '{other}' (expected standard, water, moss_rock, bark, foliage, waterfall, wood, or alpine)"
             )),
         }
     }
@@ -206,6 +208,9 @@ pub struct PolyMesh {
     /// Optional per-vertex normals imported directly from glTF `NORMAL` (length == `verts.len()` when active).
     #[serde(skip)]
     pub vert_normals: Vec<Vec3>,
+    /// Optional per-vertex wind sway weights `[0..1]` imported from glTF `COLOR_0` R-channel (`0` = root locked, `1` = full tip sway).
+    #[serde(skip)]
+    pub wind_weights: Vec<f32>,
     #[serde(default)]
     pub smooth_angle_deg: Option<f64>,
     #[serde(default)]
@@ -227,6 +232,7 @@ impl PolyMesh {
             materials: Vec::new(),
             textures: Vec::new(),
             vert_normals: Vec::new(),
+            wind_weights: Vec::new(),
             smooth_angle_deg: None,
             weighted_normals: false,
             next_lineage: 1,

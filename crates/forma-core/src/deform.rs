@@ -481,3 +481,72 @@ pub fn deform_lattice(mesh: &PolyMesh, corners: &[Vec3; 8], op_id: u32) -> Resul
     out.ensure_outward_winding();
     Ok(out)
 }
+
+/// Real-time directional travelling wind gust & flutter deformation for grass fields, prairies, and forests.
+/// Uses per-vertex `mesh.wind_weights` (from glTF `COLOR_0` R-channel: 0 = root locked, 1 = full tip sway)
+/// when present, or automatically falls back to normalized height `((z - z_min)/(z_max - z_min))^1.5`.
+/// Also tilts vertex normals downwind in sync with travelling gusts so sunlight shimmers across prairie waves!
+pub fn apply_wind(
+    mesh: &PolyMesh,
+    strength: f64,
+    speed: f64,
+    scale: f64,
+    dir: (f64, f64),
+    flutter: f64,
+    time: f64,
+) -> PolyMesh {
+    let mut out = mesh.clone();
+    if out.verts.is_empty() || strength.abs() < 1e-9 {
+        return out;
+    }
+    let dl = (dir.0 * dir.0 + dir.1 * dir.1).sqrt();
+    let (dx, dy) = if dl > 1e-9 { (dir.0 / dl, dir.1 / dl) } else { (1.0, 0.0) };
+    let (px, py) = (-dy, dx);
+
+    let use_weights = out.wind_weights.len() == out.verts.len();
+    let (z_min, inv_h) = if use_weights {
+        (0.0, 1.0)
+    } else {
+        let bb = out.aabb();
+        (bb.min.z, 1.0 / (bb.max.z - bb.min.z).max(1e-4))
+    };
+    let has_vn = out.vert_normals.len() == out.verts.len();
+    let inv_s = 1.0 / strength.abs().max(0.25);
+
+    for i in 0..out.verts.len() {
+        let v = out.verts[i];
+        let w = if use_weights {
+            out.wind_weights[i] as f64
+        } else {
+            (((v.z - z_min) * inv_h).clamp(0.0, 1.0)).powf(1.5)
+        };
+        if w < 1e-4 {
+            continue;
+        }
+        let along = v.x * dx + v.y * dy;
+        let across = v.x * px + v.y * py;
+        let p1 = along * scale - time * speed;
+        let p2 = along * (scale * 2.15) + across * (scale * 0.78) - time * (speed * 1.55) + 1.7;
+        let p3 = v.x * 1.35 + v.y * 1.15 + v.z * 0.65 - time * (speed * 3.6);
+        let wave = 0.62 * p1.sin() + 0.38 * p2.sin();
+        let gust = 0.56 + 0.44 * wave; // sustained downwind lean + rolling gust surges
+        let disp = strength * w * (gust + flutter * p3.sin());
+        let cross = 0.18 * strength * w * p2.cos();
+        let arc_drop = (0.20 * disp * disp * inv_s).min(0.32 * strength.abs() * w);
+
+        out.verts[i] = Vec3::new(
+            v.x + dx * disp + px * cross,
+            v.y + dy * disp + py * cross,
+            v.z - arc_drop,
+        );
+        if has_vn {
+            let tilt = (0.36 * w * gust).clamp(-0.65, 0.65);
+            let n = out.vert_normals[i];
+            let nt = Vec3::new(n.x + dx * tilt, n.y + dy * tilt, n.z);
+            if nt.len_sq() > 1e-12 {
+                out.vert_normals[i] = nt.normalized();
+            }
+        }
+    }
+    out
+}
